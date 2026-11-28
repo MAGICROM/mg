@@ -1,0 +1,3032 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <string.h>
+#include <ctype.h>
+
+/* =========================================================================
+ * A. VECTEUR
+ * ========================================================================= */
+
+ // Déclare un type de vecteur pour n'importe quelle struct T
+#define VEC_DEF(Type, VecName) \
+    typedef struct {           \
+        Type  *data;           \
+        size_t count;          \
+        size_t capacity;       \
+    } VecName
+
+// Ajoute un élément (alloue/double la capacité automatiquement)
+#define vec_push(v, item) do {                                                \
+    if ((v)->count >= (v)->capacity) {                                        \
+        (v)->capacity = (v)->capacity ? (v)->capacity * 2 : 32;               \
+        (v)->data = realloc((v)->data, (v)->capacity * sizeof(*(v)->data));   \
+    }                                                                         \
+    (v)->data[(v)->count++] = (item);                                         \
+} while (0)
+
+// Libère la mémoire
+#define vec_free(v) do { \
+    free((v)->data);     \
+    (v)->data = NULL;    \
+    (v)->count = 0;      \
+    (v)->capacity = 0;   \
+} while (0)
+
+enum {
+    MAX_OPERANDS = 4,
+    OP_DST       = 0,
+    OP_SRC       = 1
+};
+
+/* =========================================================================
+ * A0. REGISTRE
+ * ========================================================================= */
+
+ const char *REG_NAMES[] = {
+    "",
+    "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
+    "r8",  "r9",  "r10", "r11", "r12", "r13", "r14", "r15",
+    "eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi",
+    "r8d", "r9d", "r10d", "r11d", "r12d", "r13d", "r14d", "r15d",
+    "rip",
+    // --- Motorola 68000 (les 18 registres) ---
+    "d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7",
+    "a0", "a1", "a2", "a3", "a4", "a5", "a6", "sp",
+    "pc", "sr",
+    // --- MOS 6502 ---
+    "X", "Y", "A",
+    // --- Arduino AVR (r0..r31 + sp) ---
+    "r0",  "r1",  "r2",  "r3",  "r4",  "r5",  "r6",  "r7",
+    "r8",  "r9",  "r10", "r11", "r12", "r13", "r14", "r15",
+    "r16", "r17", "r18", "r19", "r20", "r21", "r22", "r23",
+    "r24", "r25", "r26", "r27", "r28", "r29", "r30", "r31",
+    "sp",
+    // --- Drapeaux universels ---
+    "Z", "N", "C", "V",
+    "BOOM"
+};
+
+typedef enum {
+    REG_NONE = 0,
+    // --- INTEL x86-64 ---
+    REG_RAX, REG_RCX, REG_RDX, REG_RBX, REG_RSP, REG_RBP, REG_RSI, REG_RDI,
+    REG_R8,  REG_R9,  REG_R10, REG_R11, REG_R12, REG_R13, REG_R14, REG_R15,
+    REG_EAX, REG_ECX, REG_EDX, REG_EBX, REG_ESP, REG_EBP, REG_ESI, REG_EDI,
+    REG_R8D, REG_R9D, REG_R10D, REG_R11D, REG_R12D, REG_R13D, REG_R14D, REG_R15D,
+    REG_RIP, 
+    // --- MOTOROLA 68000 ---
+    REG_D0, REG_D1, REG_D2, REG_D3, REG_D4, REG_D5, REG_D6, REG_D7,
+    REG_A0, REG_A1, REG_A2, REG_A3, REG_A4, REG_A5, REG_A6, REG_A7,
+    REG_M68K_PC, REG_SR, 
+    // --- MOS 6502 ---
+    REG_6502_X, REG_6502_Y, REG_6502_A,
+    // --- Arduino AVR ---
+    REG_AVR_R0,  REG_AVR_R1,  REG_AVR_R2,  REG_AVR_R3,  REG_AVR_R4,  REG_AVR_R5,  REG_AVR_R6,  REG_AVR_R7,
+    REG_AVR_R8,  REG_AVR_R9,  REG_AVR_R10, REG_AVR_R11, REG_AVR_R12, REG_AVR_R13, REG_AVR_R14, REG_AVR_R15,
+    REG_AVR_R16, REG_AVR_R17, REG_AVR_R18, REG_AVR_R19, REG_AVR_R20, REG_AVR_R21, REG_AVR_R22, REG_AVR_R23,
+    REG_AVR_R24, REG_AVR_R25, REG_AVR_R26, REG_AVR_R27, REG_AVR_R28, REG_AVR_R29, REG_AVR_R30, REG_AVR_R31,
+    REG_AVR_SP,
+    // --- Drapeaux universels ---
+    REG_FLAG_Z, REG_FLAG_N, REG_FLAG_C, REG_FLAG_V, 
+    REG_COUNT
+} RegID;
+
+/* =========================================================================
+ * A0. EMULATEUR
+ * ========================================================================= */
+
+ typedef enum { SPACE_CONST, SPACE_REG, SPACE_RAM, SPACE_TEMP } SpaceType;
+
+typedef struct {
+    uint8_t  space;   // CONST, REG, RAM ou TEMP
+    uint8_t  size;    // 1, 2, 4 ou 8 octets
+    uint64_t data;  // Valeur immédiate (CONST), index registre (REG), ou adresse (RAM)
+} VARIABLE;
+
+typedef enum {
+    // =========================================================================
+    // 1. MICRO-OPÉRATIONS ATOMIQUES (Exécutées directement par la VM)
+    // =========================================================================
+    UOP_NOP = 0, // Ne rien faire
+
+    // --- Transfert & Mémoire ---
+    UOP_COPY,    // out = in0
+    UOP_LOAD,    // out = RAM[in0]
+    UOP_STORE,   // RAM[in0] = in1
+
+    // --- Arithmétique ---
+    UOP_ADD,     // out = in0 + in1
+    UOP_SUB,     // out = in0 - in1
+    UOP_MUL,     // out = in0 * in1
+    UOP_DIV,     // out = in0 / in1 (non signé)
+    UOP_SDIV,    // out = (int64_t)in0 / (int64_t)in1 (signé)
+    UOP_REM,     // out = in0 % in1 (non signé)
+    UOP_SREM,    // out = (int64_t)in0 % (int64_t)in1 (signé)
+
+    // --- Logique & Décalages ---
+    UOP_AND,     // out = in0 & in1
+    UOP_OR,      // out = in0 | in1
+    UOP_XOR,     // out = in0 ^ in1
+    UOP_SHL,     // out = in0 << in1
+    UOP_SHR,     // out = in0 >> in1 (logique)
+    UOP_SAR,     // out = (int64_t)in0 >> in1 (arithmétique, conserve le signe)
+
+    // --- Comparaison & Drapeaux ---
+    UOP_EQ,      // out = (in0 == in1)
+    UOP_LT,      // out = (in0 < in1) (non signé -> Carry)
+    UOP_SLT,     // out = ((int64_t)in0 < (int64_t)in1) (signé -> Negative)
+
+    // --- Contrôle de flux ---
+    UOP_JMP,     // pc = in0; return;
+    UOP_CBRANCH, // if (in0 != 0) { pc = in1; return; }
+
+    // =========================================================================
+    // 2. OPCODES COMPOSITES DE LEXIQUE (Dépliés par le Lifter en UOP atomiques)
+    // =========================================================================
+    UOP_LEA,     // Calcul d'adresse effective sans déréférencer la mémoire
+    UOP_CMP,     // Soustraction sans écriture du résultat (met à jour Z, N, C)
+    UOP_TEST,    // Comparaison à 0 (met à jour Z, N)
+
+    // --- Pile & Sous-routines ---
+    UOP_PUSH,    // SP -= size; RAM[SP] = in0
+    UOP_POP,     // out = RAM[SP]; SP += size
+    UOP_CALL,    // Push return_addr; JMP in0
+    UOP_RET,     // Pop return_addr; JMP return_addr
+
+    // --- Branchements conditionnels matériels (lus depuis les flags Z, N, C) ---
+    UOP_JE,      // Saut si Z == 1 (beq / je)
+    UOP_JNE,     // Saut si Z == 0 (bne / jne)
+    UOP_JL,      // Saut si signé < (blt / jl)
+    UOP_JGE,     // Saut si signé >= (bge / jge)
+    UOP_JG,      // Saut si signé > (bgt / jg)
+    UOP_JLE,     // Saut si signé <= (ble / jle)
+
+    // --- Spécificités matérielles (68000 / x86 / 6502) ---
+    UOP_SWAP,    // Échange mots haut/bas (swap 68000)
+    UOP_EXT,     // Extension de signe (ext.w / ext.l / cbw / cwde)
+    UOP_DBRA,    // Décrémente compteur et saute si != -1 (dbra 68000)
+    UOP_TRAP,    // Interruption logicielle / exception CPU (brk, int, trap)
+    UOP_DB       // Donnée brute non décodée (fallback)
+} MicroOpCode;
+
+// =========================================================================
+// OPERATION D'UN META PROCESSEUR
+// =========================================================================
+
+typedef struct {
+    uint8_t op;
+    VARIABLE out;      // Destination
+    VARIABLE in0;      // Source A
+    VARIABLE in1;      // Source B
+} OPERATION;
+VEC_DEF(OPERATION, Instructions);
+
+static inline VARIABLE var_const(uint8_t size, uint64_t val) {
+    return (VARIABLE){ .space = SPACE_CONST, .size = size, .data = val };
+}
+
+#define VM_FLAG_SLOT 36
+static inline VARIABLE var_reg(uint8_t size, uint16_t reg_id) {
+    uint16_t slot = reg_id;
+    uint8_t  actual_size = size;
+
+    if (reg_id >= REG_EAX && reg_id <= REG_R15D) {
+        slot = reg_id - REG_EAX;
+        actual_size = 4;
+    } else if (reg_id >= REG_RAX && reg_id <= REG_RIP) {
+        slot = reg_id - REG_RAX;
+    } else if (reg_id >= REG_D0 && reg_id <= REG_SR) {
+        slot = reg_id - REG_D0;
+    } else if (reg_id >= REG_6502_X && reg_id <= REG_6502_A) {
+        slot = reg_id - REG_6502_X;
+    } else if (reg_id >= REG_AVR_R0 && reg_id <= REG_AVR_SP) {
+        slot = reg_id - REG_AVR_R0;        // AVR -> slots 0..32
+    } else if (reg_id >= REG_FLAG_Z && reg_id <= REG_FLAG_V) {
+    slot = VM_FLAG_SLOT + (reg_id - REG_FLAG_Z);
+}
+
+    return (VARIABLE){ .space = SPACE_REG, .size = actual_size, .data = slot * 8 };
+}
+
+static inline VARIABLE var_temp(uint8_t size, uint16_t temp_id) {
+    return (VARIABLE){ .space = SPACE_TEMP, .size = size, .data = temp_id * 8 };
+}
+
+static inline void emit_op(Instructions *ir, uint8_t op, VARIABLE out, VARIABLE in0, VARIABLE in1) {
+    vec_push(ir, ((OPERATION){ .op = op, .out = out, .in0 = in0, .in1 = in1 }));
+}
+
+// =========================================================================
+// PROCESSEUR
+// =========================================================================
+
+typedef struct {
+    uint8_t  regs[40 * 8];     // Tous les registres + flags du CPU (D0..D7, A0..A7, SR ou A, X, Y, P)
+    uint8_t  temps[256];    // Registres temporaires d'une instruction
+    uint8_t *ram;           // Mémoire principale
+    size_t   ram_size;
+    uint64_t pc;            // Program Counter
+    bool     big_endian;    // true pour 68000, false pour 6502/x86
+    bool     halted;
+} VIRTUAL_MACHINE;
+
+// =========================================================================
+// PROCESSEUR READ
+// =========================================================================
+
+static uint64_t vm_read(const VIRTUAL_MACHINE *vm, VARIABLE v) {
+    if (v.size == 0) return 0;
+    if (v.space == SPACE_CONST) return v.data;
+
+    const uint8_t *mem = (v.space == SPACE_REG)  ? vm->regs  :
+                         (v.space == SPACE_TEMP) ? vm->temps : vm->ram;
+    size_t max_len     = (v.space == SPACE_REG)  ? sizeof(vm->regs)  :
+                         (v.space == SPACE_TEMP) ? sizeof(vm->temps) : vm->ram_size;
+
+    if (v.data + v.size > max_len) return 0; // Sécurité anti-débordement
+
+    uint64_t val = 0;
+    for (uint8_t i = 0; i < v.size; i++) {
+        uint8_t b = mem[v.data + i];
+        val = vm->big_endian ? ((val << 8) | b) : (val | ((uint64_t)b << (i * 8)));
+    }
+    return val;
+}
+
+// =========================================================================
+// PROCESSEUR WRITE
+// =========================================================================
+
+static void vm_write(VIRTUAL_MACHINE *vm, VARIABLE v, uint64_t val) {
+    if (v.size == 0 || v.space == SPACE_CONST) return;
+
+    uint8_t *mem   = (v.space == SPACE_REG)  ? vm->regs  :
+                     (v.space == SPACE_TEMP) ? vm->temps : vm->ram;
+    size_t max_len = (v.space == SPACE_REG)  ? sizeof(vm->regs)  :
+                     (v.space == SPACE_TEMP) ? sizeof(vm->temps) : vm->ram_size;
+
+    if (v.data + v.size > max_len) return;
+
+    for (uint8_t i = 0; i < v.size; i++) {
+        uint8_t shift = vm->big_endian ? ((v.size - 1 - i) * 8) : (i * 8);
+        mem[v.data + i] = (uint8_t)((val >> shift) & 0xFF);
+    }
+}
+
+// =========================================================================
+// IRQ
+// =========================================================================
+
+void vm_trigger_irq(VIRTUAL_MACHINE *vm, ARCH_LIFT_INFO arch, uint64_t vector_addr) {
+    // 1. Empiler le PC courant (2 octets pour 6502/AVR, 4 octets pour 68000)
+    VARIABLE sp = var_reg(arch.ptr_size, arch.sp_reg);
+    uint64_t cur_sp = vm_read(vm, sp) - arch.ptr_size;
+    vm_write(vm, sp, cur_sp);
+    vm_write(vm, (VARIABLE){ SPACE_RAM, arch.ptr_size, cur_sp }, vm->pc);
+
+    // 2. Sauter vers le vecteur d'interruption (ex: 0x0020 pour Timer0 Overflow sur Arduino)
+    vm->pc = vector_addr;
+}
+
+// =========================================================================
+// PROCESSEUR EXECUTE
+// =========================================================================
+
+void vm_exec_ir(VIRTUAL_MACHINE *vm, const Instructions *ir, uint8_t ins_size) {
+    memset(vm->temps, 0, sizeof(vm->temps));
+    vm->pc += ins_size; // Avance par défaut à l'instruction suivante
+
+    for (size_t i = 0; i < ir->count; i++) {
+        const OPERATION *op = &ir->data[i];
+        uint64_t a = vm_read(vm, op->in0);
+        uint64_t b = vm_read(vm, op->in1);
+
+        // Extension de signe propre pour UOP_SLT et UOP_SAR selon la largeur de in0 (1, 2, 4 ou 8 octets)
+        int64_t sa = (op->in0.size == 1) ? (int8_t)a  :
+                     (op->in0.size == 2) ? (int16_t)a :
+                     (op->in0.size == 4) ? (int32_t)a : (int64_t)a;
+        int64_t sb = (op->in1.size == 1) ? (int8_t)b  :
+                     (op->in1.size == 2) ? (int16_t)b :
+                     (op->in1.size == 4) ? (int32_t)b : (int64_t)b;
+
+        switch (op->op) {
+            case UOP_NOP:   break;
+            case UOP_COPY:  vm_write(vm, op->out, a); break;
+            case UOP_LOAD:  vm_write(vm, op->out, vm_read(vm, (VARIABLE){ SPACE_RAM, op->out.size, a })); break;
+            case UOP_STORE: vm_write(vm, (VARIABLE){ SPACE_RAM, op->in1.size, a }, b); break;
+
+            case UOP_ADD:   vm_write(vm, op->out, a + b); break;
+            case UOP_SUB:   vm_write(vm, op->out, a - b); break;
+            case UOP_MUL:   vm_write(vm, op->out, a * b); break;
+            case UOP_DIV:   if (b == 0) { vm->halted = true; return; } vm_write(vm, op->out, a / b); break;
+            case UOP_SDIV:  if (b == 0) { vm->halted = true; return; } vm_write(vm, op->out, (uint64_t)(sa / sb)); break;
+            case UOP_REM:   if (b == 0) { vm->halted = true; return; } vm_write(vm, op->out, a % b); break;
+            case UOP_SREM:  if (b == 0) { vm->halted = true; return; } vm_write(vm, op->out, (uint64_t)(sa % sb)); break;
+
+            case UOP_AND:   vm_write(vm, op->out, a & b); break;
+            case UOP_OR:    vm_write(vm, op->out, a | b); break;
+            case UOP_XOR:   vm_write(vm, op->out, a ^ b); break;
+            case UOP_SHL:   vm_write(vm, op->out, a << b); break;
+            case UOP_SHR:   vm_write(vm, op->out, a >> b); break;
+            case UOP_SAR:   vm_write(vm, op->out, (uint64_t)(sa >> b)); break;
+
+            case UOP_EQ:    vm_write(vm, op->out, a == b ? 1 : 0); break;
+            case UOP_LT:    vm_write(vm, op->out, a < b  ? 1 : 0); break;
+            case UOP_SLT:   vm_write(vm, op->out, sa < sb ? 1 : 0); break;
+
+            case UOP_JMP:     vm->pc = a; return;
+            case UOP_CBRANCH: if (a != 0) { vm->pc = b; return; } break;
+        }
+    }
+}
+
+// Lecture générique d'un Varnode (1, 2, 4 ou 8 octets)
+static uint64_t read_vn(VIRTUAL_MACHINE *vm, VARIABLE v) {
+    if (v.space == SPACE_CONST) return v.data;
+    uint8_t *buf = (v.space == SPACE_REG) ? vm->regs : (v.space == SPACE_TEMP) ? vm->temps : vm->ram;
+    uint64_t val = 0;
+    for (uint8_t i = 0; i < v.size; i++) {
+        uint8_t b = buf[v.data + i];
+        val = vm->big_endian ? ((val << 8) | b) : (val | ((uint64_t)b << (i * 8)));
+    }
+    return val;
+}
+
+// Écriture générique dans un Varnode
+static void write_vn(VIRTUAL_MACHINE *vm, VARIABLE v, uint64_t val) {
+    if (v.space == SPACE_CONST) return;
+    uint8_t *buf = (v.space == SPACE_REG) ? vm->regs : (v.space == SPACE_TEMP) ? vm->temps : vm->ram;
+    for (uint8_t i = 0; i < v.size; i++) {
+        uint8_t shift = vm->big_endian ? ((v.size - 1 - i) * 8) : (i * 8);
+        buf[v.data + i] = (uint8_t)((val >> shift) & 0xFF);
+    }
+}
+
+// Exécution d'une liste de micro-opérations (1 instruction CPU)
+void emu_step_uops(VIRTUAL_MACHINE *vm, const OPERATION *uops, size_t count) {
+    for (size_t i = 0; i < count; i++) {
+        const OPERATION *u = &uops[i];
+        uint64_t a = read_vn(vm, u->in0);
+        uint64_t b = read_vn(vm, u->in1);
+
+        switch (u->op) {
+            case UOP_COPY:    write_vn(vm, u->out, a); break;
+            case UOP_LOAD:    write_vn(vm, u->out, read_vn(vm, (VARIABLE){ SPACE_RAM, u->out.size, a })); break;
+            case UOP_STORE:   write_vn(vm, (VARIABLE){ SPACE_RAM, u->in1.size, a }, b); break;
+
+            case UOP_ADD:     write_vn(vm, u->out, a + b); break;
+            case UOP_SUB:     write_vn(vm, u->out, a - b); break;
+            case UOP_MUL:     write_vn(vm, u->out, a * b); break;
+            case UOP_AND:     write_vn(vm, u->out, a & b); break;
+            case UOP_OR:      write_vn(vm, u->out, a | b); break;
+            case UOP_XOR:     write_vn(vm, u->out, a ^ b); break;
+            case UOP_SHL:     write_vn(vm, u->out, a << b); break;
+            case UOP_SHR:     write_vn(vm, u->out, a >> b); break;
+
+            case UOP_EQ:      write_vn(vm, u->out, a == b); break;
+            case UOP_LT:      write_vn(vm, u->out, a < b); break;
+            case UOP_SLT:     write_vn(vm, u->out, (int64_t)a < (int64_t)b); break;
+
+            case UOP_JMP:     vm->pc = a; return;
+            case UOP_CBRANCH: if (b != 0) { vm->pc = a; return; } break;
+        }
+    }
+}
+
+/* =========================================================================
+ * 1. ENUMS NUMÉRIQUES & STRUCTURES IR
+ * ========================================================================= */
+
+//Architecture processeur
+typedef struct {
+    uint8_t  ptr_size; // 4 (68000), 8 (x86_64), 2 (6502)
+    uint16_t sp_reg;   // REG_A7 (68000), REG_RSP (x86_64)
+    uint16_t reg_base; // REG_D0 (68000), REG_RAX (x86_64), REG_6502_X (6502)
+} ARCH_LIFT_INFO;
+
+typedef enum {
+    FMT_UNKNOWN = 0,
+    FMT_ELF,          // .o, .so ou exécutable Linux/BSD
+    FMT_PE,           // .exe, .dll, .sys Windows (en-tête MZ + PE\0\0)
+    FMT_COFF,         // .obj Windows (sans en-tête MZ)
+    FMT_AMIGA_HUNK,   // Exécutable ou objet AmigaOS (68000)
+    FMT_MACHO,        // Binaire macOS / iOS
+    FMT_IHEX,
+    FMT_RAW         
+} FileFormat;
+
+typedef enum {
+    ARCH_UNKNOWN = 0,
+    ARCH_X86,         // 32-bit x86
+    ARCH_X86_64,      // 64-bit x86_64
+    ARCH_M68K,        // Motorola 68000 / 68020+
+    ARCH_ARM64,
+    ARCH_6502,        // AArch64
+    ARCH_AVR
+} ArchType;
+
+typedef enum {
+    OP_NONE = 0, OP_DB, OP_NOP, OP_RET, OP_PUSH, OP_POP,
+    OP_MOV, OP_LEA, OP_ADD, OP_SUB, OP_AND, OP_OR, OP_XOR, OP_CMP, OP_TEST,
+    OP_CALL, OP_JMP, OP_JE, OP_JNE, OP_JG, OP_JLE, OP_JL, OP_JGE, OP_MOVSX, OP_MUL, OP_DIV,OP_SHL,OP_SAR, OP_TRAP
+} OpcodeID;
+
+
+
+typedef enum {
+    OPER_NONE = 0,
+    OPER_REG,
+    OPER_IMM,
+    OPER_ADDR,
+    OPER_MEM,
+    OPER_MEM_PREDEC,
+    OPER_MEM_POSTINC
+} OperandType;
+
+typedef enum {
+    ENC_NONE = 0,
+    ENC_MODRM_REG,      // Champ 'reg' de ModR/M
+    ENC_MODRM_RM,       // Champ 'r/m' de ModR/M
+    ENC_OP_REG,         // Registre dans les 3 bits bas de l'opcode (0x50+r, 0xB8+r)
+    ENC_IMM8,           // Immédiat signé 8 bits
+    ENC_IMM32,          // lit un int32_t (4 octets) même si is_64bit est vrai (pour 0xC7).
+    ENC_IMM32_64,       // Immédiat 32 bits ou 64 bits (selon REX.W)
+    ENC_REL8,           // Saut relatif 8 bits
+    ENC_REL32,          // Saut relatif 32 bits
+    ENC_OP_REG_VAR,      //comme ENC_OP_REG, mais passe is_64bit à x86_reg_id (pour 0xB8..0xBF, qui fait mov eax, imm32 sans REX.W et mov rax, imm64 avec REX.W). 
+    
+    ENC_M68K_EA_SRC, 
+    ENC_M68K_EA_DST,
+    ENC_M68K_DN,
+    ENC_M68K_AN,
+    ENC_M68K_AN_SRC,
+    ENC_M68K_IMM8_Q,
+    ENC_M68K_IMM8,   
+    ENC_M68K_IMM16,
+    ENC_M68K_IMM32,
+    ENC_M68K_MOVEQ,
+    ENC_M68K_REL,
+    ENC_M68K_REL16,
+    ENC_M68K_DN_SRC,
+    ENC_M68K_REGMASK,
+    ENC_M68K_SHIFT_IMM,
+    
+    ENC_6502_ABS,
+    ENC_6502_IND,
+    ENC_6502_REL,
+    ENC_6502_IMM,
+    ENC_6502_ZP,
+    ENC_6502_ZPX,
+    ENC_6502_ZPY,   
+    ENC_6502_ABSX,
+    ENC_6502_ABSY,
+    ENC_6502_A,
+    ENC_6502_X,
+    ENC_6502_Y,
+    ENC_6502_SR,
+    ENC_6502_C_0,
+    ENC_6502_C_1,
+    
+    ENC_AVR_REL12,
+    ENC_AVR_REL7,
+    ENC_AVR_RD16,
+    ENC_AVR_RD,
+    ENC_AVR_RR,
+    ENC_AVR_K8,
+    ENC_AVR_IO6,        
+    ENC_AVR_BIT3,
+    ENC_AVR_BIT3_INV,
+    ENC_AVR_IO5  
+} OperandEncoding;
+
+enum { SEC_NAME_LEN = 16 , SYM_NAME_LEN = 64, NAME_LEN = 16, INFO_LEN = 128};
+
+/* =========================================================================
+ * B. STRUCTURES
+ * ========================================================================= */
+
+// Architecture
+ typedef struct {
+    FileFormat format;
+    ArchType   arch;
+    uint8_t    is_big_endian; // 0 = Little Endian, 1 = Big Endian
+    uint8_t    is_64bit;      // 0 = 32-bit, 1 = 64-bit
+} BinaryInfo;
+
+// Parametre
+typedef struct {
+    bool implicit;
+    uint8_t type;
+    uint8_t base;
+    uint8_t index;
+    uint8_t scale;
+    int64_t val;
+} OPERAND;
+
+static VARIABLE lift_operand(const OPERAND *op, uint8_t size, uint8_t ptr_size,
+                             bool deref, bool is_jump_target,
+                             Instructions *ir, uint16_t *tmp_cnt, VARIABLE *out_ea) {
+    VARIABLE none = {0};
+    if (out_ea) *out_ea = none;
+
+    switch (op->type) {
+        case OPER_IMM:
+            return var_const(size, (uint64_t)op->val);
+
+        case OPER_ADDR: {
+            VARIABLE ea = var_const(ptr_size, (uint64_t)op->val);
+            if (is_jump_target || !deref) return ea;
+            if (out_ea) *out_ea = ea;
+            VARIABLE val_tmp = var_temp(size, (*tmp_cnt)++);
+            emit_op(ir, UOP_LOAD, val_tmp, ea, none);
+            return val_tmp;
+        }
+
+        case OPER_REG:
+            return var_reg(size, op->base);
+
+        case OPER_MEM:
+        case OPER_MEM_POSTINC:
+        case OPER_MEM_PREDEC: {
+            VARIABLE base = var_reg(ptr_size, op->base);
+            if (op->type == OPER_MEM_PREDEC) {
+                emit_op(ir, UOP_SUB, base, base, var_const(ptr_size, size));
+            }
+
+            VARIABLE ea = base;
+            if (op->index != REG_NONE) {
+                VARIABLE idx_val = var_reg(ptr_size, op->index);
+                // Gestion du scale (ex: [rax + rbx*4] sur x86_64) !
+                if (op->scale > 1) {
+                    VARIABLE t_mul = var_temp(ptr_size, (*tmp_cnt)++);
+                    emit_op(ir, UOP_MUL, t_mul, idx_val, var_const(ptr_size, op->scale));
+                    idx_val = t_mul;
+                }
+                VARIABLE t_idx = var_temp(ptr_size, (*tmp_cnt)++);
+                emit_op(ir, UOP_ADD, t_idx, ea, idx_val);
+                ea = t_idx;
+            }
+            if (op->val != 0) {
+                VARIABLE t_disp = var_temp(ptr_size, (*tmp_cnt)++);
+                emit_op(ir, UOP_ADD, t_disp, ea, var_const(ptr_size, (uint64_t)op->val));
+                ea = t_disp;
+            }
+
+            if (!deref) return ea;
+
+            if (out_ea) *out_ea = ea;
+            VARIABLE val_tmp = var_temp(size, (*tmp_cnt)++);
+            emit_op(ir, UOP_LOAD, val_tmp, ea, none);
+
+            if (op->type == OPER_MEM_POSTINC) {
+                emit_op(ir, UOP_ADD, base, base, var_const(ptr_size, size));
+            }
+            return val_tmp;
+        }
+        default:
+            return none;
+    }
+}
+
+// Instruction
+typedef struct {
+    uint64_t address;
+    uint16_t opcode;
+    uint16_t def_idx;
+    uint8_t  size;
+    OPERAND  ops[MAX_OPERANDS];
+} INSTRUCTION;
+VEC_DEF(INSTRUCTION, InstructionVec);
+
+// Instruction pour décrire l'instruction set
+typedef struct {
+    uint32_t mask;                       // Masque binaire (ex: 0xFF, 0xF8, 0xFFFF, 0xF1C0)
+    uint32_t pattern;                    // Motif attendu (ex: 0x89, 0x50, 0x0FAF, 0x2000)
+    int8_t   modrm_ext;                  // -1 = aucun, 0..7 = bits reg de ModR/M (/0../7)
+    uint16_t opcode;                     // Ton OpcodeID universel (OP_MOV, OP_ADD, OP_RET...)
+    uint8_t width;                       //1, 2, 4 ou 8 octets (0 = taille par défaut du CPU).
+    uint8_t flags;                       //masque des drapeaux modifiés (FL_Z = 1, FL_N = 2, FL_C = 4, FL_V = 8, FL_ZN = 3, FL_ALL = 15, FL_NONE = 0).
+    uint8_t  op_encodings[MAX_OPERANDS]; // ENC_* pour ops[0], ops[1]...
+    char     name[NAME_LEN];             // Mnémonique natif du CPU ("ret", "rts", "move.l")
+    char     info[INFO_LEN];             // Description / commentaire automatique façon IDA
+} INSTRUCTION_DEF;
+
+// Table des sections du code 
+typedef struct {
+    size_t position;                 // Offset dans le fichier (PointerToRawData / sh_offset)
+    size_t size;                     // Taille en octets (SizeOfRawData / sh_size)
+    size_t depart;                   // Start Id in case of multiple .text
+    char   section_name[SEC_NAME_LEN];
+} SECTION;
+VEC_DEF(SECTION, SectionVec);
+
+// Table des symboles
+typedef struct {
+    uint64_t address;
+    uint16_t section_idx;              // Index de section (base 0)
+    char   symbol_name[SYM_NAME_LEN];
+} SYMBOL;
+VEC_DEF(SYMBOL, SymbolVec);
+
+// Vecteur d'adresses internes (loc_XXXX)
+VEC_DEF(uint64_t, AddrVec);
+
+// Vecteur d'adresses table de reallocation
+typedef struct {
+    uint16_t src_section;   // Section contenant l'instruction (ex: .text)
+    uint16_t dst_section;   // Section cible (ex: .data), ou 0xFFFF si symbole externe
+    uint64_t patch_offset;  // Offset 64-bit du trou à patcher dans src_section
+    int64_t  addend;        // Décalage ajouté (ex: +8 pour tableau[2], 0 sur Amiga Hunk)
+    int32_t  sym_idx;       // Index dans SymbolVec (-1 si résolu par adresse, >= 0 pour appel externe)
+} RELOCATOR;
+VEC_DEF(RELOCATOR, RelocVec);
+
+// Tete de lecture du fichier
+typedef struct {
+    ARCH_LIFT_INFO         ali;
+    bool                   big_endian;
+    uint8_t                reading_mode; // 1 = flux d'octets (x86), 2 = mots 16-bit (68k, AVR)
+    const INSTRUCTION_DEF *lexicon;
+    size_t                 lex_size;
+    size_t                 to_read;      // Octets restants dans le buffer
+    const uint8_t         *next;         // Tête de lecture courante
+    uint64_t               addr;         // Adresse virtuelle/offset courant (pratique pour les sauts !)
+    uint16_t               section_id;
+    SymbolVec             *symbols;
+} LECTURE_HEAD;
+// Lis 1 octet
+static inline uint8_t head_read8(LECTURE_HEAD *h) {
+    if (h->to_read == 0) return 0;
+    uint8_t val = *h->next++;
+    h->to_read--;
+    h->addr++;
+    return val;
+}
+// Lis 2 octets
+static inline uint16_t head_read16(LECTURE_HEAD *h) {
+    if (h->to_read < 2) return 0;
+    uint16_t b0 = *h->next;
+    uint16_t b1 = *(h->next + 1);
+    h->next    += 2;
+    h->to_read -= 2;
+    h->addr    += 2;
+    return h->big_endian ? (uint16_t)((b0 << 8) | b1)
+                         : (uint16_t)((b1 << 8) | b0);
+}
+// Lis 4 octets
+static inline uint32_t head_read32(LECTURE_HEAD *h) {
+    uint32_t a = head_read16(h);
+    uint32_t b = head_read16(h);
+    return h->big_endian ? ((a << 16) | b) : ((b << 16) | a);
+}
+// Lis 8 octets
+static inline uint64_t head_read64(LECTURE_HEAD *h) {
+    uint64_t a = head_read32(h);
+    uint64_t b = head_read32(h);
+    return h->big_endian ? ((a << 32) | b) : ((b << 32) | a);
+}
+// Registres de decodage d'instruction
+typedef struct {
+    LECTURE_HEAD *head;
+    uint32_t      op_word;
+    uint64_t      start_addr;
+    uint8_t       rex;
+    uint8_t       width;
+    OPERAND       modrm_reg;
+    OPERAND       modrm_rm;
+} DECODE_CTX;
+
+/* =========================================================================
+ * B. INSTRUCTIONS SETS
+ * ========================================================================= */
+
+// Alias de compatibilité pour ne rien casser dans LEXICON_X86_64 et decode_next :
+#define OP_NOP   UOP_NOP
+#define OP_MOV   UOP_COPY
+#define OP_LEA   UOP_LEA
+#define OP_ADD   UOP_ADD
+#define OP_SUB   UOP_SUB
+#define OP_MUL   UOP_MUL
+#define OP_DIV   UOP_DIV
+#define OP_AND   UOP_AND
+#define OP_OR    UOP_OR
+#define OP_XOR   UOP_XOR
+#define OP_SHL   UOP_SHL
+#define OP_SHR   UOP_SHR
+#define OP_SAR   UOP_SAR
+#define OP_CMP   UOP_CMP
+#define OP_TEST  UOP_TEST
+#define OP_PUSH  UOP_PUSH
+#define OP_POP   UOP_POP
+#define OP_CALL  UOP_CALL
+#define OP_RET   UOP_RET
+#define OP_JMP   UOP_JMP
+#define OP_JE    UOP_JE
+#define OP_JNE   UOP_JNE
+#define OP_JL    UOP_JL
+#define OP_JGE   UOP_JGE
+#define OP_JG    UOP_JG
+#define OP_JLE   UOP_JLE
+#define OP_TRAP  UOP_TRAP
+#define OP_DB    UOP_DB
+
+// Masques de drapeaux CPU (à placer juste au-dessus de INSTRUCTION_DEF) :
+enum {
+    FL_NONE = 0,
+    FL_Z    = 1 << 0,
+    FL_N    = 1 << 1,
+    FL_C    = 1 << 2,
+    FL_V    = 1 << 3,
+    FL_ZN   = FL_Z | FL_N,
+    FL_ZNC   = FL_Z | FL_N | FL_C,
+    FL_ZNCV = FL_Z | FL_N | FL_C | FL_V
+};
+
+const INSTRUCTION_DEF LEXICON_X86_64[] = {
+    // --- Contrôle de base ---
+    { 0xFF,   0x90,   -1, UOP_NOP,  0, FL_NONE, { ENC_NONE,       ENC_NONE },      "nop",    "No operation" },
+    { 0xFF,   0xC3,   -1, UOP_RET,  0, FL_NONE, { ENC_NONE,       ENC_NONE },      "ret",    "Return from procedure" },
+
+    // --- Pile (PUSH / POP registres) ---
+    { 0xF8,   0x50,   -1, UOP_PUSH, 0, FL_NONE, { ENC_OP_REG,     ENC_NONE },      "push",   "Push register onto stack" },
+    { 0xF8,   0x58,   -1, UOP_POP,  0, FL_NONE, { ENC_OP_REG,     ENC_NONE },      "pop",    "Pop top of stack into register" },
+
+    // --- Transfert de données (MOV / LEA / MOVSXD) ---
+    { 0xFF,   0x89,   -1, UOP_COPY, 0, FL_NONE, { ENC_MODRM_RM,   ENC_MODRM_REG }, "mov",    "Move register to r/m" },
+    { 0xFF,   0x8B,   -1, UOP_COPY, 0, FL_NONE, { ENC_MODRM_REG,  ENC_MODRM_RM },  "mov",    "Move r/m to register" },
+    { 0xF8,   0xB8,   -1, UOP_COPY, 0, FL_NONE, { ENC_OP_REG_VAR, ENC_IMM32_64 },  "mov",    "Move immediate to register" },
+    { 0xFF,   0xC7,    0, UOP_COPY, 4, FL_NONE, { ENC_MODRM_RM,   ENC_IMM32 },     "mov",    "Move immediate32 to r/m" },
+    { 0xFF,   0x8D,   -1, UOP_LEA,  0, FL_NONE, { ENC_MODRM_REG,  ENC_MODRM_RM },  "lea",    "Load effective address" },
+    { 0xFF,   0x63,   -1, UOP_EXT,  4, FL_NONE, { ENC_MODRM_REG,  ENC_MODRM_RM },  "movsxd", "Move doubleword to quadword with sign-extension" },
+
+    // --- Arithmétique & Logique (r/m, reg) ---
+    { 0xFF,   0x01,   -1, UOP_ADD,  0, FL_ZNCV, { ENC_MODRM_RM,   ENC_MODRM_REG }, "add",    "Add register to r/m" },
+    { 0xFF,   0x03,   -1, UOP_ADD,  0, FL_ZNCV, { ENC_MODRM_REG,  ENC_MODRM_RM },  "add",    "Add r/m to register" },
+    { 0xFF,   0x29,   -1, UOP_SUB,  0, FL_ZNCV, { ENC_MODRM_RM,   ENC_MODRM_REG }, "sub",    "Subtract register from r/m" },
+    { 0xFF,   0x2B,   -1, UOP_SUB,  0, FL_ZNCV, { ENC_MODRM_REG,  ENC_MODRM_RM },  "sub",    "Subtract r/m from register" },
+    { 0xFF,   0x21,   -1, UOP_AND,  0, FL_ZN,   { ENC_MODRM_RM,   ENC_MODRM_REG }, "and",    "Logical AND" },
+    { 0xFF,   0x09,   -1, UOP_OR,   0, FL_ZN,   { ENC_MODRM_RM,   ENC_MODRM_REG }, "or",     "Logical inclusive OR" },
+    { 0xFF,   0x31,   -1, UOP_XOR,  0, FL_ZN,   { ENC_MODRM_RM,   ENC_MODRM_REG }, "xor",    "Logical exclusive OR" },
+    { 0xFF,   0x39,   -1, UOP_CMP,  0, FL_ZNCV, { ENC_MODRM_RM,   ENC_MODRM_REG }, "cmp",    "Compare register with r/m" },
+    { 0xFF,   0x3B,   -1, UOP_CMP,  0, FL_ZNCV, { ENC_MODRM_REG,  ENC_MODRM_RM },  "cmp",    "Compare r/m with register" },
+    { 0xFF,   0x85,   -1, UOP_TEST, 0, FL_ZN,   { ENC_MODRM_RM,   ENC_MODRM_REG }, "test",   "Logical compare (sets flags)" },
+    { 0xFFFF, 0x0FAF, -1, UOP_MUL,  0, FL_ZN,   { ENC_MODRM_REG,  ENC_MODRM_RM },  "imul",   "Signed multiply" },
+
+    // --- Groupe 1 (0x83 /0..7 : Opérations avec immédiat 8 bits signé) ---
+    { 0xFF,   0x83,    0, UOP_ADD,  0, FL_ZNCV, { ENC_MODRM_RM,   ENC_IMM8 },      "add",    "Add sign-extended imm8 to r/m" },
+    { 0xFF,   0x83,    1, UOP_OR,   0, FL_ZN,   { ENC_MODRM_RM,   ENC_IMM8 },      "or",     "Logical OR sign-extended imm8" },
+    { 0xFF,   0x83,    4, UOP_AND,  0, FL_ZN,   { ENC_MODRM_RM,   ENC_IMM8 },      "and",    "Logical AND sign-extended imm8" },
+    { 0xFF,   0x83,    5, UOP_SUB,  0, FL_ZNCV, { ENC_MODRM_RM,   ENC_IMM8 },      "sub",    "Subtract sign-extended imm8 from r/m" },
+    { 0xFF,   0x83,    6, UOP_XOR,  0, FL_ZN,   { ENC_MODRM_RM,   ENC_IMM8 },      "xor",    "Logical XOR sign-extended imm8" },
+    { 0xFF,   0x83,    7, UOP_CMP,  0, FL_ZNCV, { ENC_MODRM_RM,   ENC_IMM8 },      "cmp",    "Compare sign-extended imm8 with r/m" },
+
+    // --- Groupe 5 (0xFF /0..6 : INC, DEC, CALL indirect, JMP indirect, PUSH indirect) ---
+    { 0xFF,   0xFF,    0, UOP_ADD,  0, FL_ZNCV, { ENC_MODRM_RM,   ENC_NONE },      "inc",    "Increment r/m by 1" },
+    { 0xFF,   0xFF,    1, UOP_SUB,  0, FL_ZNCV, { ENC_MODRM_RM,   ENC_NONE },      "dec",    "Decrement r/m by 1" },
+    { 0xFF,   0xFF,    2, UOP_CALL, 0, FL_NONE, { ENC_MODRM_RM,   ENC_NONE },      "call",   "Call procedure (indirect)" },
+    { 0xFF,   0xFF,    4, UOP_JMP,  0, FL_NONE, { ENC_MODRM_RM,   ENC_NONE },      "jmp",    "Jump (indirect)" },
+    { 0xFF,   0xFF,    6, UOP_PUSH, 0, FL_NONE, { ENC_MODRM_RM,   ENC_NONE },      "push",   "Push r/m onto stack" },
+
+    // --- Appels et Sauts directs (rel8 / rel32) ---
+    { 0xFF,   0xE8,   -1, UOP_CALL, 0, FL_NONE, { ENC_REL32,      ENC_NONE },      "call",   "Call procedure (relative)" },
+    { 0xFF,   0xE9,   -1, UOP_JMP,  0, FL_NONE, { ENC_REL32,      ENC_NONE },      "jmp",    "Unconditional jump (near)" },
+    { 0xFF,   0xEB,   -1, UOP_JMP,  0, FL_NONE, { ENC_REL8,       ENC_NONE },      "jmp",    "Unconditional jump (short)" },
+
+    // --- Sauts conditionnels courts (0x70..0x7F, rel8) ---
+    { 0xFF,   0x74,   -1, UOP_JE,   0, FL_NONE, { ENC_REL8,       ENC_NONE },      "je",     "Jump if equal (ZF=1)" },
+    { 0xFF,   0x75,   -1, UOP_JNE,  0, FL_NONE, { ENC_REL8,       ENC_NONE },      "jne",    "Jump if not equal (ZF=0)" },
+    { 0xFF,   0x7C,   -1, UOP_JL,   0, FL_NONE, { ENC_REL8,       ENC_NONE },      "jl",     "Jump if less (SF!=OF)" },
+    { 0xFF,   0x7D,   -1, UOP_JGE,  0, FL_NONE, { ENC_REL8,       ENC_NONE },      "jge",    "Jump if greater or equal (SF=OF)" },
+    { 0xFF,   0x7E,   -1, UOP_JLE,  0, FL_NONE, { ENC_REL8,       ENC_NONE },      "jle",    "Jump if less or equal (ZF=1 or SF!=OF)" },
+    { 0xFF,   0x7F,   -1, UOP_JG,   0, FL_NONE, { ENC_REL8,       ENC_NONE },      "jg",     "Jump if greater (ZF=0 and SF=OF)" },
+
+    // --- Sauts conditionnels longs (0x0F 0x80..0x8F, rel32) ---
+    { 0xFFFF, 0x0F84, -1, UOP_JE,   0, FL_NONE, { ENC_REL32,      ENC_NONE },      "je",     "Jump near if equal (ZF=1)" },
+    { 0xFFFF, 0x0F85, -1, UOP_JNE,  0, FL_NONE, { ENC_REL32,      ENC_NONE },      "jne",    "Jump near if not equal (ZF=0)" },
+    { 0xFFFF, 0x0F8C, -1, UOP_JL,   0, FL_NONE, { ENC_REL32,      ENC_NONE },      "jl",     "Jump near if less (SF!=OF)" },
+    { 0xFFFF, 0x0F8D, -1, UOP_JGE,  0, FL_NONE, { ENC_REL32,      ENC_NONE },      "jge",    "Jump near if greater or equal (SF=OF)" },
+    { 0xFFFF, 0x0F8E, -1, UOP_JLE,  0, FL_NONE, { ENC_REL32,      ENC_NONE },      "jle",    "Jump near if less or equal (ZF=1 or SF!=OF)" },
+    { 0xFFFF, 0x0F8F, -1, UOP_JG,   0, FL_NONE, { ENC_REL32,      ENC_NONE },      "jg",     "Jump near if greater (ZF=0 and SF=OF)" }
+};
+enum { LEXICON_X86_64_COUNT = sizeof(LEXICON_X86_64) / sizeof(LEXICON_X86_64[0]) };
+
+const INSTRUCTION_DEF LEXICON_M68K[] = {
+    // --- Contrôle & Pile (Masques exacts 0xFFFF en premier) ---
+    { 0xFFFF, 0x4E71, -1, UOP_NOP,  4, FL_NONE, { ENC_NONE,        ENC_NONE },        "nop",     "No operation" },
+    { 0xFFFF, 0x4E75, -1, UOP_RET,  4, FL_NONE, { ENC_NONE,        ENC_NONE },        "rts",     "Return from subroutine" },
+    { 0xFFFF, 0x4E73, -1, UOP_RET,  4, FL_NONE, { ENC_NONE,        ENC_NONE },        "rte",     "Return from exception" },
+
+    // --- Prologues / Épilogues C sur 68000 (LINK / UNLK) ---
+    { 0xFFF8, 0x4E50, -1, UOP_PUSH, 4, FL_NONE, { ENC_M68K_AN_SRC, ENC_M68K_IMM16 },  "link",    "Link and allocate stack frame" },
+    { 0xFFF8, 0x4E58, -1, UOP_POP,  4, FL_NONE, { ENC_M68K_AN_SRC, ENC_NONE },        "unlk",    "Unlink stack frame" },
+
+    // --- Sauts, Appels & Boucles ---
+    { 0xFFC0, 0x4E80, -1, UOP_CALL, 4, FL_NONE, { ENC_M68K_EA_SRC, ENC_NONE },        "jsr",     "Jump to subroutine" },
+    { 0xFFC0, 0x4EC0, -1, UOP_JMP,  4, FL_NONE, { ENC_M68K_EA_SRC, ENC_NONE },        "jmp",     "Jump unconditionally" },
+    { 0xFFF8, 0x51C8, -1, UOP_DBRA, 2, FL_NONE, { ENC_M68K_DN_SRC, ENC_M68K_REL16 },  "dbra",    "Decrement and branch until -1" },
+
+    { 0xFF00, 0x6100, -1, UOP_CALL, 4, FL_NONE, { ENC_M68K_REL,    ENC_NONE },        "bsr",     "Branch to subroutine" },
+    { 0xFF00, 0x6000, -1, UOP_JMP,  4, FL_NONE, { ENC_M68K_REL,    ENC_NONE },        "bra",     "Branch always" },
+    { 0xFF00, 0x6700, -1, UOP_JE,   4, FL_NONE, { ENC_M68K_REL,    ENC_NONE },        "beq",     "Branch if equal (Z=1)" },
+    { 0xFF00, 0x6600, -1, UOP_JNE,  4, FL_NONE, { ENC_M68K_REL,    ENC_NONE },        "bne",     "Branch if not equal (Z=0)" },
+    { 0xFF00, 0x6C00, -1, UOP_JGE,  4, FL_NONE, { ENC_M68K_REL,    ENC_NONE },        "bge",     "Branch if greater or equal" },
+    { 0xFF00, 0x6D00, -1, UOP_JL,   4, FL_NONE, { ENC_M68K_REL,    ENC_NONE },        "blt",     "Branch if less than" },
+    { 0xFF00, 0x6E00, -1, UOP_JG,   4, FL_NONE, { ENC_M68K_REL,    ENC_NONE },        "bgt",     "Branch if greater than" },
+    { 0xFF00, 0x6F00, -1, UOP_JLE,  4, FL_NONE, { ENC_M68K_REL,    ENC_NONE },        "ble",     "Branch if less or equal" },
+
+    // --- Transfert de données (MOVEQ, LEA, MOVE.B / .W / .L) ---
+    { 0xF100, 0x7000, -1, UOP_COPY, 4, FL_ZN,   { ENC_M68K_MOVEQ,  ENC_M68K_DN },     "moveq",   "Move quick 8-bit immediate to Dn" },
+    { 0xF1C0, 0x41C0, -1, UOP_LEA,  4, FL_NONE, { ENC_M68K_EA_SRC, ENC_M68K_AN },     "lea",     "Load effective address into An" },
+    { 0xF000, 0x1000, -1, UOP_COPY, 1, FL_ZN,   { ENC_M68K_EA_SRC, ENC_M68K_EA_DST }, "move.b",  "Move byte" },
+    { 0xF000, 0x3000, -1, UOP_COPY, 2, FL_ZN,   { ENC_M68K_EA_SRC, ENC_M68K_EA_DST }, "move.w",  "Move word" },
+    { 0xF000, 0x2000, -1, UOP_COPY, 4, FL_ZN,   { ENC_M68K_EA_SRC, ENC_M68K_EA_DST }, "move.l",  "Move longword" },
+
+    // --- Arithmétique & Logique (ADD, SUB, AND, OR, EOR, CMP) ---
+    { 0xF1C0, 0xD000, -1, UOP_ADD,  1, FL_ZNCV, { ENC_M68K_EA_SRC, ENC_M68K_DN },     "add.b",   "Add byte to Dn" },
+    { 0xF1C0, 0xD040, -1, UOP_ADD,  2, FL_ZNCV, { ENC_M68K_EA_SRC, ENC_M68K_DN },     "add.w",   "Add word to Dn" },
+    { 0xF1C0, 0xD080, -1, UOP_ADD,  4, FL_ZNCV, { ENC_M68K_EA_SRC, ENC_M68K_DN },     "add.l",   "Add longword to Dn" },
+    { 0xF1C0, 0x9080, -1, UOP_SUB,  4, FL_ZNCV, { ENC_M68K_EA_SRC, ENC_M68K_DN },     "sub.l",   "Subtract longword from Dn" },
+    { 0xF1C0, 0xC080, -1, UOP_AND,  4, FL_ZN,   { ENC_M68K_EA_SRC, ENC_M68K_DN },     "and.l",   "Logical AND longword with Dn" },
+    { 0xF1C0, 0x8080, -1, UOP_OR,   4, FL_ZN,   { ENC_M68K_EA_SRC, ENC_M68K_DN },     "or.l",    "Logical OR longword with Dn" },
+    { 0xF1C0, 0xB180, -1, UOP_XOR,  4, FL_ZN,   { ENC_M68K_DN,     ENC_M68K_EA_SRC }, "eor.l",   "Exclusive OR Dn with <ea>" },
+    { 0xF1C0, 0xB080, -1, UOP_CMP,  4, FL_ZNCV, { ENC_M68K_EA_SRC, ENC_M68K_DN },     "cmp.l",   "Compare longword with Dn" },
+
+    // --- Opérations immédiates (ADDI) ---
+    { 0xFFC0, 0x0600, -1, UOP_ADD,  1, FL_ZNCV, { ENC_M68K_IMM16,  ENC_M68K_EA_SRC }, "addi.b",  "Add immediate byte" },
+    { 0xFFC0, 0x0640, -1, UOP_ADD,  2, FL_ZNCV, { ENC_M68K_IMM16,  ENC_M68K_EA_SRC }, "addi.w",  "Add immediate word" },
+    { 0xFFC0, 0x0680, -1, UOP_ADD,  4, FL_ZNCV, { ENC_M68K_IMM32,  ENC_M68K_EA_SRC }, "addi.l",  "Add immediate longword" },
+
+    // --- Multiplication & Division signées ---
+    { 0xF1C0, 0xC1C0, -1, UOP_MUL,  2, FL_ZNCV, { ENC_M68K_EA_SRC, ENC_M68K_DN },     "muls.w",  "Signed multiply" },
+    { 0xF1C0, 0x81C0, -1, UOP_SDIV, 2, FL_ZNCV, { ENC_M68K_EA_SRC, ENC_M68K_DN },     "divs.w",  "Signed divide" },
+
+    // --- Opérations rapides (ADDQ / SUBQ) & Test / Clear ---
+    { 0xF1C0, 0x5080, -1, UOP_ADD,  4, FL_ZNCV, { ENC_M68K_IMM8_Q, ENC_M68K_EA_SRC }, "addq.l",  "Add quick (1..8) to <ea>" },
+    { 0xF1C0, 0x5180, -1, UOP_SUB,  4, FL_ZNCV, { ENC_M68K_IMM8_Q, ENC_M68K_EA_SRC }, "subq.l",  "Subtract quick (1..8) from <ea>" },
+    { 0xFFC0, 0x4200, -1, UOP_XOR,  1, FL_ZN,   { ENC_M68K_EA_SRC, ENC_NONE },        "clr.b",   "Clear byte operand" },
+    { 0xFFC0, 0x4240, -1, UOP_XOR,  2, FL_ZN,   { ENC_M68K_EA_SRC, ENC_NONE },        "clr.w",   "Clear word operand" },
+    { 0xFFC0, 0x4280, -1, UOP_XOR,  4, FL_ZN,   { ENC_M68K_EA_SRC, ENC_NONE },        "clr.l",   "Clear longword operand" },
+    { 0xFFC0, 0x4A00, -1, UOP_TEST, 1, FL_ZN,   { ENC_M68K_EA_SRC, ENC_NONE },        "tst.b",   "Test byte operand" },
+    { 0xFFC0, 0x4A40, -1, UOP_TEST, 2, FL_ZN,   { ENC_M68K_EA_SRC, ENC_NONE },        "tst.w",   "Test word operand" },
+    { 0xFFC0, 0x4A80, -1, UOP_TEST, 4, FL_ZN,   { ENC_M68K_EA_SRC, ENC_NONE },        "tst.l",   "Test longword operand (set flags)" },
+
+    // --- Extensions & Échanges (SWAP / EXT) ---
+    { 0xFFF8, 0x4840, -1, UOP_SWAP, 4, FL_ZN,   { ENC_M68K_DN_SRC, ENC_NONE },        "swap",    "Swap register halves" },
+    { 0xFFF8, 0x4880, -1, UOP_EXT,  2, FL_ZN,   { ENC_M68K_DN_SRC, ENC_NONE },        "ext.w",   "Sign-extend byte to word" },
+    { 0xFFF8, 0x48C0, -1, UOP_EXT,  4, FL_ZN,   { ENC_M68K_DN_SRC, ENC_NONE },        "ext.l",   "Sign-extend word to longword" },
+
+    // --- MOVEM (Sauvegarde / Restauration de registres) ---
+    { 0xFFC0, 0x48C0, -1, UOP_PUSH, 4, FL_NONE, { ENC_M68K_REGMASK,   ENC_M68K_EA_SRC }, "movem.l", "Move multiple registers to memory" },
+    { 0xFFC0, 0x4CC0, -1, UOP_POP,  4, FL_NONE, { ENC_M68K_REGMASK,   ENC_M68K_EA_SRC }, "movem.l", "Move multiple registers from memory" },
+
+    // --- Manipulation de bits (BSET statique) ---
+    { 0xFFC0, 0x08C0, -1, UOP_OR,   4, FL_ZN,   { ENC_M68K_IMM16,     ENC_M68K_EA_SRC }, "bset",    "Test a bit and set" },
+
+    // --- Décalages (LSL / ASR) ---
+    { 0xF1F8, 0xE148, -1, UOP_SHL,  2, FL_ZNCV, { ENC_M68K_SHIFT_IMM, ENC_M68K_DN_SRC }, "lsl.w",   "Logical shift left word (imm)" },
+    { 0xF1F8, 0xE168, -1, UOP_SHL,  2, FL_ZNCV, { ENC_M68K_DN,        ENC_M68K_DN_SRC }, "lsl.w",   "Logical shift left word (reg)" },
+    { 0xF1F8, 0xE080, -1, UOP_SAR,  4, FL_ZNCV, { ENC_M68K_SHIFT_IMM, ENC_M68K_DN_SRC }, "asr.l",   "Arithmetic shift right long (imm)" },
+    { 0xF1F8, 0xE0A0, -1, UOP_SAR,  4, FL_ZNCV, { ENC_M68K_DN,        ENC_M68K_DN_SRC }, "asr.l",   "Arithmetic shift right long (reg)" }
+};
+enum { LEXICON_M68K_COUNT = sizeof(LEXICON_M68K) / sizeof(LEXICON_M68K[0]) };
+
+const INSTRUCTION_DEF LEXICON_6502[] = {
+    // --- Contrôle, Pile & Sauts ---
+    { 0xFF, 0x00, -1, UOP_TRAP, 1, FL_NONE, { ENC_NONE,       ENC_NONE },      "brk", "Force Break / Software IRQ" },
+    { 0xFF, 0x40, -1, UOP_RET,  2, FL_NONE, { ENC_NONE,       ENC_NONE },      "rti", "Return from Interrupt" },
+    { 0xFF, 0x60, -1, UOP_RET,  2, FL_NONE, { ENC_NONE,       ENC_NONE },      "rts", "Return from Subroutine" },
+    { 0xFF, 0x20, -1, UOP_CALL, 2, FL_NONE, { ENC_6502_ABS,   ENC_NONE },      "jsr", "Jump to Subroutine" },
+    { 0xFF, 0x4C, -1, UOP_JMP,  2, FL_NONE, { ENC_6502_ABS,   ENC_NONE },      "jmp", "Jump Absolute" },
+    { 0xFF, 0x6C, -1, UOP_JMP,  2, FL_NONE, { ENC_6502_IND,   ENC_NONE },      "jmp", "Jump Indirect ($xxxx)" },
+    { 0xFF, 0xEA, -1, UOP_NOP,  1, FL_NONE, { ENC_NONE,       ENC_NONE },      "nop", "No Operation" },
+
+    { 0xFF, 0x48, -1, UOP_PUSH, 1, FL_NONE, { ENC_6502_A,     ENC_NONE },      "pha", "Push Accumulator" },
+    { 0xFF, 0x68, -1, UOP_POP,  1, FL_ZN,   { ENC_6502_A,     ENC_NONE },      "pla", "Pull Accumulator" },
+    { 0xFF, 0x08, -1, UOP_PUSH, 1, FL_NONE, { ENC_6502_SR,    ENC_NONE },      "php", "Push Processor Status" },
+    { 0xFF, 0x28, -1, UOP_POP,  1, FL_ZNCV, { ENC_6502_SR,    ENC_NONE },      "plp", "Pull Processor Status" },
+
+    // --- Branchements relatifs ---
+    { 0xFF, 0x10, -1, UOP_JGE,  2, FL_NONE, { ENC_6502_REL,   ENC_NONE },      "bpl", "Branch if Plus (N=0)" },
+    { 0xFF, 0x30, -1, UOP_JL,   2, FL_NONE, { ENC_6502_REL,   ENC_NONE },      "bmi", "Branch if Minus (N=1)" },
+    { 0xFF, 0x90, -1, UOP_JL,   2, FL_NONE, { ENC_6502_REL,   ENC_NONE },      "bcc", "Branch if Carry Clear (C=0)" },
+    { 0xFF, 0xB0, -1, UOP_JGE,  2, FL_NONE, { ENC_6502_REL,   ENC_NONE },      "bcs", "Branch if Carry Set (C=1)" },
+    { 0xFF, 0xD0, -1, UOP_JNE,  2, FL_NONE, { ENC_6502_REL,   ENC_NONE },      "bne", "Branch if Not Equal (Z=0)" },
+    { 0xFF, 0xF0, -1, UOP_JE,   2, FL_NONE, { ENC_6502_REL,   ENC_NONE },      "beq", "Branch if Equal (Z=1)" },
+
+    // --- Chargement & Stockage (LDA, LDX, LDY, STA, STX, STY -> format canonique dst, src1) ---
+    { 0xFF, 0xA9, -1, UOP_COPY, 1, FL_ZN,   { ENC_6502_A,     ENC_6502_IMM },  "lda", "Load A Immediate" },
+    { 0xFF, 0xA5, -1, UOP_COPY, 1, FL_ZN,   { ENC_6502_A,     ENC_6502_ZP },   "lda", "Load A Zero Page" },
+    { 0xFF, 0xB5, -1, UOP_COPY, 1, FL_ZN,   { ENC_6502_A,     ENC_6502_ZPX },  "lda", "Load A Zero Page,X" },
+    { 0xFF, 0xAD, -1, UOP_COPY, 1, FL_ZN,   { ENC_6502_A,     ENC_6502_ABS },  "lda", "Load A Absolute" },
+    { 0xFF, 0xBD, -1, UOP_COPY, 1, FL_ZN,   { ENC_6502_A,     ENC_6502_ABSX }, "lda", "Load A Absolute,X" },
+    { 0xFF, 0xB9, -1, UOP_COPY, 1, FL_ZN,   { ENC_6502_A,     ENC_6502_ABSY }, "lda", "Load A Absolute,Y" },
+
+    { 0xFF, 0xA2, -1, UOP_COPY, 1, FL_ZN,   { ENC_6502_X,     ENC_6502_IMM },  "ldx", "Load X Immediate" },
+    { 0xFF, 0xA6, -1, UOP_COPY, 1, FL_ZN,   { ENC_6502_X,     ENC_6502_ZP },   "ldx", "Load X Zero Page" },
+    { 0xFF, 0xAE, -1, UOP_COPY, 1, FL_ZN,   { ENC_6502_X,     ENC_6502_ABS },  "ldx", "Load X Absolute" },
+
+    { 0xFF, 0xA0, -1, UOP_COPY, 1, FL_ZN,   { ENC_6502_Y,     ENC_6502_IMM },  "ldy", "Load Y Immediate" },
+    { 0xFF, 0xA4, -1, UOP_COPY, 1, FL_ZN,   { ENC_6502_Y,     ENC_6502_ZP },   "ldy", "Load Y Zero Page" },
+    { 0xFF, 0xAC, -1, UOP_COPY, 1, FL_ZN,   { ENC_6502_Y,     ENC_6502_ABS },  "ldy", "Load Y Absolute" },
+
+    { 0xFF, 0x85, -1, UOP_COPY, 1, FL_NONE, { ENC_6502_ZP,    ENC_6502_A },    "sta", "Store A Zero Page" },
+    { 0xFF, 0x95, -1, UOP_COPY, 1, FL_NONE, { ENC_6502_ZPX,   ENC_6502_A },    "sta", "Store A Zero Page,X" },
+    { 0xFF, 0x8D, -1, UOP_COPY, 1, FL_NONE, { ENC_6502_ABS,   ENC_6502_A },    "sta", "Store A Absolute" },
+    { 0xFF, 0x9D, -1, UOP_COPY, 1, FL_NONE, { ENC_6502_ABSX,  ENC_6502_A },    "sta", "Store A Absolute,X" },
+    { 0xFF, 0x99, -1, UOP_COPY, 1, FL_NONE, { ENC_6502_ABSY,  ENC_6502_A },    "sta", "Store A Absolute,Y" },
+
+    { 0xFF, 0x86, -1, UOP_COPY, 1, FL_NONE, { ENC_6502_ZP,    ENC_6502_X },    "stx", "Store X Zero Page" },
+    { 0xFF, 0x8E, -1, UOP_COPY, 1, FL_NONE, { ENC_6502_ABS,   ENC_6502_X },    "stx", "Store X Absolute" },
+    { 0xFF, 0x84, -1, UOP_COPY, 1, FL_NONE, { ENC_6502_ZP,    ENC_6502_Y },    "sty", "Store Y Zero Page" },
+    { 0xFF, 0x8C, -1, UOP_COPY, 1, FL_NONE, { ENC_6502_ABS,   ENC_6502_Y },    "sty", "Store Y Absolute" },
+
+    // --- Transferts, Incréments & Flags ---
+    { 0xFF, 0xAA, -1, UOP_COPY, 1, FL_ZN,   { ENC_6502_X,     ENC_6502_A },    "tax", "Transfer A to X" },
+    { 0xFF, 0x8A, -1, UOP_COPY, 1, FL_ZN,   { ENC_6502_A,     ENC_6502_X },    "txa", "Transfer X to A" },
+    { 0xFF, 0xA8, -1, UOP_COPY, 1, FL_ZN,   { ENC_6502_Y,     ENC_6502_A },    "tay", "Transfer A to Y" },
+    { 0xFF, 0x98, -1, UOP_COPY, 1, FL_ZN,   { ENC_6502_A,     ENC_6502_Y },    "tya", "Transfer Y to A" },
+    { 0xFF, 0xE8, -1, UOP_ADD,  1, FL_ZN,   { ENC_6502_X,     ENC_NONE },      "inx", "Increment X" },
+    { 0xFF, 0xCA, -1, UOP_SUB,  1, FL_ZN,   { ENC_6502_X,     ENC_NONE },      "dex", "Decrement X" },
+    { 0xFF, 0xC8, -1, UOP_ADD,  1, FL_ZN,   { ENC_6502_Y,     ENC_NONE },      "iny", "Increment Y" },
+    { 0xFF, 0x88, -1, UOP_SUB,  1, FL_ZN,   { ENC_6502_Y,     ENC_NONE },      "dey", "Decrement Y" },
+    { 0xFF, 0x18, -1, UOP_COPY, 1, FL_C,    { ENC_6502_C_0,   ENC_NONE },      "clc", "Clear Carry Flag" },
+    { 0xFF, 0x38, -1, UOP_COPY, 1, FL_C,    { ENC_6502_C_1,   ENC_NONE },      "sec", "Set Carry Flag" },
+    { 0xFF, 0x78, -1, UOP_NOP,  1, FL_NONE, { ENC_NONE,       ENC_NONE },      "sei", "Set Interrupt Disable" },
+    { 0xFF, 0x58, -1, UOP_NOP,  1, FL_NONE, { ENC_NONE,       ENC_NONE },      "cli", "Clear Interrupt Disable" },
+
+    // --- Arithmétique, Logique & Comparaisons ---
+    { 0xFF, 0x69, -1, UOP_ADD,  1, FL_ZNCV, { ENC_6502_A,     ENC_6502_IMM },  "adc", "Add with Carry Immediate" },
+    { 0xFF, 0xE9, -1, UOP_SUB,  1, FL_ZNCV, { ENC_6502_A,     ENC_6502_IMM },  "sbc", "Subtract with Carry Immediate" },
+    { 0xFF, 0x29, -1, UOP_AND,  1, FL_ZN,   { ENC_6502_A,     ENC_6502_IMM },  "and", "Logical AND Immediate" },
+    { 0xFF, 0x09, -1, UOP_OR,   1, FL_ZN,   { ENC_6502_A,     ENC_6502_IMM },  "ora", "Logical OR Immediate" },
+    { 0xFF, 0x49, -1, UOP_XOR,  1, FL_ZN,   { ENC_6502_A,     ENC_6502_IMM },  "eor", "Exclusive OR Immediate" },
+    { 0xFF, 0xC9, -1, UOP_CMP,  1, FL_ZNC,  { ENC_6502_A,     ENC_6502_IMM },  "cmp", "Compare A Immediate" },
+    { 0xFF, 0xE0, -1, UOP_CMP,  1, FL_ZNC,  { ENC_6502_X,     ENC_6502_IMM },  "cpx", "Compare X Immediate" },
+    { 0xFF, 0xC0, -1, UOP_CMP,  1, FL_ZNC,  { ENC_6502_Y,     ENC_6502_IMM },  "cpy", "Compare Y Immediate" },
+
+    // =========================================================================
+    // OPCODES NON DOCUMENTÉS (Illegal Opcodes MOS 6502)
+    // =========================================================================
+    { 0xFF, 0xA7, -1, UOP_COPY, 1, FL_ZN,   { ENC_6502_A,     ENC_6502_ZP },   "lax", "[UNDOC] Load A and X (Zero Page)" },
+    { 0xFF, 0xAF, -1, UOP_COPY, 1, FL_ZN,   { ENC_6502_A,     ENC_6502_ABS },  "lax", "[UNDOC] Load A and X (Absolute)" },
+    { 0xFF, 0x87, -1, UOP_AND,  1, FL_NONE, { ENC_6502_ZP,    ENC_6502_A },    "sax", "[UNDOC] Store A & X (Zero Page)" },
+    { 0xFF, 0x8F, -1, UOP_AND,  1, FL_NONE, { ENC_6502_ABS,   ENC_6502_A },    "sax", "[UNDOC] Store A & X (Absolute)" },
+    { 0xFF, 0xC7, -1, UOP_CMP,  1, FL_ZNC,  { ENC_6502_ZP,    ENC_6502_A },    "dcp", "[UNDOC] DEC + CMP (Zero Page)" },
+    { 0xFF, 0xCF, -1, UOP_CMP,  1, FL_ZNC,  { ENC_6502_ABS,   ENC_6502_A },    "dcp", "[UNDOC] DEC + CMP (Absolute)" },
+    { 0xFF, 0xE7, -1, UOP_SUB,  1, FL_ZNCV, { ENC_6502_ZP,    ENC_6502_A },    "isb", "[UNDOC] INC + SBC (Zero Page)" },
+    { 0xFF, 0xEF, -1, UOP_SUB,  1, FL_ZNCV, { ENC_6502_ABS,   ENC_6502_A },    "isb", "[UNDOC] INC + SBC (Absolute)" },
+    { 0xFF, 0x04, -1, UOP_NOP,  1, FL_NONE, { ENC_6502_ZP,    ENC_NONE },      "dop", "[UNDOC] 2-byte NOP (Zero Page)" },
+    { 0xFF, 0x0C, -1, UOP_NOP,  1, FL_NONE, { ENC_6502_ABS,   ENC_NONE },      "top", "[UNDOC] 3-byte NOP (Absolute)" },
+    { 0xFF, 0x02, -1, UOP_TRAP, 1, FL_NONE, { ENC_NONE,       ENC_NONE },      "jam", "[UNDOC] Halt CPU Bus (likely DATA!)" }
+};
+enum { LEXICON_6502_COUNT = sizeof(LEXICON_6502) / sizeof(LEXICON_6502[0]) };
+
+const INSTRUCTION_DEF LEXICON_AVR[] = {
+    // --- Contrôle & Sauts ---
+    { 0xFFFF, 0x0000, -1, UOP_NOP,  1, FL_NONE, { ENC_NONE,      ENC_NONE },   "nop",   "No operation" },
+    { 0xFFFF, 0x9508, -1, UOP_RET,  2, FL_NONE, { ENC_NONE,      ENC_NONE },   "ret",   "Return from subroutine" },
+    { 0xF000, 0xC000, -1, UOP_JMP,  2, FL_NONE, { ENC_AVR_REL12, ENC_NONE },   "rjmp",  "Relative jump" },
+    { 0xF000, 0xD000, -1, UOP_CALL, 2, FL_NONE, { ENC_AVR_REL12, ENC_NONE },   "rcall", "Relative call to subroutine" },
+    { 0xFC07, 0xF001, -1, UOP_JE,   2, FL_NONE, { ENC_AVR_REL7,  ENC_NONE },   "breq",  "Branch if equal (Z=1)" },
+    { 0xFC07, 0xF401, -1, UOP_JNE,  2, FL_NONE, { ENC_AVR_REL7,  ENC_NONE },   "brne",  "Branch if not equal (Z=0)" },
+
+    // --- Transfert de données ---
+    { 0xF000, 0xE000, -1, UOP_COPY, 1, FL_NONE, { ENC_AVR_RD16,  ENC_AVR_K8 }, "ldi",   "Load immediate into r16..r31" },
+    { 0xFC00, 0x2C00, -1, UOP_COPY, 1, FL_NONE, { ENC_AVR_RD,    ENC_AVR_RR }, "mov",   "Copy register" },
+
+    // --- Arithmétique & Logique ---
+    { 0xFC00, 0x0C00, -1, UOP_ADD,  1, FL_ZNCV, { ENC_AVR_RD,    ENC_AVR_RR }, "add",   "Add without carry" },
+    { 0xFC00, 0x1800, -1, UOP_SUB,  1, FL_ZNCV, { ENC_AVR_RD,    ENC_AVR_RR }, "sub",   "Subtract without carry" },
+    { 0xF000, 0x5000, -1, UOP_SUB,  1, FL_ZNCV, { ENC_AVR_RD16,  ENC_AVR_K8 }, "subi",  "Subtract immediate" },
+    { 0xFC00, 0x2000, -1, UOP_AND,  1, FL_ZN,   { ENC_AVR_RD,    ENC_AVR_RR }, "and",   "Logical AND" },
+    { 0xFC00, 0x2800, -1, UOP_OR,   1, FL_ZN,   { ENC_AVR_RD,    ENC_AVR_RR }, "or",    "Logical OR" },
+    { 0xFC00, 0x2400, -1, UOP_XOR,  1, FL_ZN,   { ENC_AVR_RD,    ENC_AVR_RR }, "eor",   "Exclusive OR" },
+    { 0xFE0F, 0x9403, -1, UOP_ADD,  1, FL_ZNCV, { ENC_AVR_RD,    ENC_NONE },   "inc",   "Increment register" },
+    { 0xFE0F, 0x940A, -1, UOP_SUB,  1, FL_ZNCV, { ENC_AVR_RD,    ENC_NONE },   "dec",   "Decrement register" },
+    { 0xFC00, 0x1400, -1, UOP_CMP,  1, FL_ZNCV, { ENC_AVR_RD,    ENC_AVR_RR }, "cp",    "Compare registers" },
+    { 0xF000, 0x3000, -1, UOP_CMP,  1, FL_ZNCV, { ENC_AVR_RD16,  ENC_AVR_K8 }, "cpi",   "Compare register with immediate" },
+    // --- GPIO / Ports d'Entrées-Sorties (DDRB, PORTB, PINB...) ---
+    { 0xF800, 0xB000, -1, UOP_COPY, 1, FL_NONE, { ENC_AVR_RD,  ENC_AVR_IO6 },      "in",  "In from I/O location" },
+    { 0xF800, 0xB800, -1, UOP_COPY, 1, FL_NONE, { ENC_AVR_IO6, ENC_AVR_RR },       "out", "Out to I/O location" },
+    { 0xFF00, 0x9A00, -1, UOP_OR,   1, FL_NONE, { ENC_AVR_IO5, ENC_AVR_BIT3 },     "sbi", "Set bit in I/O register" },
+    { 0xFF00, 0x9800, -1, UOP_AND,  1, FL_NONE, { ENC_AVR_IO5, ENC_AVR_BIT3_INV }, "cbi", "Clear bit in I/O register" },
+};
+enum { LEXICON_AVR_COUNT = sizeof(LEXICON_AVR) / sizeof(LEXICON_AVR[0]) };
+
+// --- Recettes MOS 6502 (Little Endian) ---
+// --- Encodeurs implicites (aucun octet lu en mémoire) ---
+static void dec_6502_a(DECODE_CTX *c, OPERAND *out) {
+    (void)c;
+    *out = (OPERAND){ .type = OPER_REG, .base = REG_6502_A, .implicit = true };
+}
+static void dec_6502_x(DECODE_CTX *c, OPERAND *out) {
+    (void)c;
+    *out = (OPERAND){ .type = OPER_REG, .base = REG_6502_X, .implicit = true };
+}
+static void dec_6502_y(DECODE_CTX *c, OPERAND *out) {
+    (void)c;
+    *out = (OPERAND){ .type = OPER_REG, .base = REG_6502_Y, .implicit = true };
+}
+static void dec_6502_sr(DECODE_CTX *c, OPERAND *out) {
+    (void)c;
+    *out = (OPERAND){ .type = OPER_REG, .base = REG_SR, .implicit = true };
+}
+static void dec_6502_c0(DECODE_CTX *c, OPERAND *out) {
+    (void)c;
+    *out = (OPERAND){ .type = OPER_IMM, .val = 0, .implicit = true };
+}
+static void dec_6502_c1(DECODE_CTX *c, OPERAND *out) {
+    (void)c;
+    *out = (OPERAND){ .type = OPER_IMM, .val = 1, .implicit = true };
+}
+
+// --- Encodeurs mémoire & immédiats MOS 6502 (Little Endian) ---
+static void dec_6502_imm(DECODE_CTX *c, OPERAND *out) {
+    *out = (OPERAND){ .type = OPER_IMM, .val = head_read8(c->head) };
+}
+static void dec_6502_zp(DECODE_CTX *c, OPERAND *out) {
+    *out = (OPERAND){ .type = OPER_ADDR, .val = head_read8(c->head) };
+}
+static void dec_6502_zpx(DECODE_CTX *c, OPERAND *out) {
+    *out = (OPERAND){ .type = OPER_MEM, .base = REG_6502_X, .val = head_read8(c->head) };
+}
+static void dec_6502_zpy(DECODE_CTX *c, OPERAND *out) {
+    *out = (OPERAND){ .type = OPER_MEM, .base = REG_6502_Y, .val = head_read8(c->head) };
+}
+static void dec_6502_abs(DECODE_CTX *c, OPERAND *out) {
+    *out = (OPERAND){ .type = OPER_ADDR, .val = head_read16(c->head) };
+}
+static void dec_6502_absx(DECODE_CTX *c, OPERAND *out) {
+    *out = (OPERAND){ .type = OPER_MEM, .base = REG_6502_X, .val = head_read16(c->head) };
+}
+static void dec_6502_absy(DECODE_CTX *c, OPERAND *out) {
+    *out = (OPERAND){ .type = OPER_MEM, .base = REG_6502_Y, .val = head_read16(c->head) };
+}
+static void dec_6502_ind(DECODE_CTX *c, OPERAND *out) {
+    *out = (OPERAND){ .type = OPER_ADDR, .val = head_read16(c->head) }; // jmp ($xxxx)
+}
+static void dec_6502_rel(DECODE_CTX *c, OPERAND *out) {
+    int8_t disp = (int8_t)head_read8(c->head);
+    *out = (OPERAND){ .type = OPER_ADDR, .val = c->head->addr + disp };
+}
+
+// --- Encodeurs AVR (op_word 16 bits) ---
+static void dec_avr_rd(DECODE_CTX *c, OPERAND *out) {
+    // Rd sur 5 bits : bits [8:4] -> r0..r31
+    uint8_t rd = (c->op_word >> 4) & 0x1F;
+    *out = (OPERAND){ .type = OPER_REG, .base = REG_AVR_R0 + rd };
+}
+
+static void dec_avr_rd16(DECODE_CTX *c, OPERAND *out) {
+    // Rd sur 4 bits : bits [7:4] -> r16..r31 (ldi, andi, ori, cpi)
+    uint8_t rd = 16 + ((c->op_word >> 4) & 0x0F);
+    *out = (OPERAND){ .type = OPER_REG, .base = REG_AVR_R0 + rd };
+}
+
+static void dec_avr_rr(DECODE_CTX *c, OPERAND *out) {
+    // Rr sur 5 bits éclatés : bit [9] + bits [3:0] -> r0..r31
+    uint8_t rr = ((c->op_word >> 5) & 0x10) | (c->op_word & 0x0F);
+    *out = (OPERAND){ .type = OPER_REG, .base = REG_AVR_R0 + rr };
+}
+
+static void dec_avr_k8(DECODE_CTX *c, OPERAND *out) {
+    // Immédiat 8 bits éclaté : bits [11:8] + bits [3:0]
+    uint8_t k = ((c->op_word >> 4) & 0xF0) | (c->op_word & 0x0F);
+    *out = (OPERAND){ .type = OPER_IMM, .val = k };
+}
+
+static void dec_avr_rel12(DECODE_CTX *c, OPERAND *out) {
+    // Saut relatif 12 bits signé en mots (rjmp / rcall)
+    int16_t disp = (int16_t)(c->op_word & 0x0FFF);
+    if (disp & 0x0800) disp |= 0xF000; // Extension de signe 12 -> 16 bits
+    *out = (OPERAND){ .type = OPER_ADDR, .val = c->head->addr + (int64_t)disp * 2 };
+}
+
+static void dec_avr_rel7(DECODE_CTX *c, OPERAND *out) {
+    // Branchement conditionnel 7 bits signé en mots (breq / brne : bits [9:3])
+    int8_t disp = (int8_t)((c->op_word >> 3) & 0x7F);
+    if (disp & 0x40) disp |= 0x80; // Extension de signe 7 -> 8 bits
+    *out = (OPERAND){ .type = OPER_ADDR, .val = c->head->addr + (int64_t)disp * 2 };
+}
+
+static void dec_avr_io6(DECODE_CTX *c, OPERAND *out) {
+    // in / out : bits [10:9] + bits [3:0] (ports I/O 0x00..0x3F)
+    uint8_t io = ((c->op_word >> 5) & 0x30) | (c->op_word & 0x0F);
+    *out = (OPERAND){ .type = OPER_ADDR, .val = (uint64_t)(io + 0x20) };
+}
+
+static void dec_avr_io5(DECODE_CTX *c, OPERAND *out) {
+    // sbi / cbi : bits [7:3] (ports I/O 0x00..0x1F -> DDRB=0x04, PORTB=0x05)
+    uint8_t io = (c->op_word >> 3) & 0x1F;
+    *out = (OPERAND){ .type = OPER_ADDR, .val = (uint64_t)(io + 0x20) };
+}
+
+static void dec_avr_bit3(DECODE_CTX *c, OPERAND *out) {
+    uint8_t bit = c->op_word & 0x07;
+    *out = (OPERAND){ .type = OPER_IMM, .val = (uint64_t)(1u << bit) }; // Masque prêt pour OR / AND
+}
+
+static void dec_avr_bit3_inv(DECODE_CTX *c, OPERAND *out) {
+    uint8_t bit = c->op_word & 0x07;
+    *out = (OPERAND){ .type = OPER_IMM, .val = (uint64_t)(~(1u << bit) & 0xFF) };
+}
+
+// --- Recettes x86_64 ---
+static inline bool is_branch_opcode(uint16_t op) {
+    return (op == OP_JMP || op == OP_JE  || op == OP_JNE ||
+            op == OP_JL  || op == OP_JGE || op == OP_JG  ||
+            op == OP_JLE || op == UOP_DBRA);
+}
+
+static inline bool is_branch_or_call(uint16_t op) {
+    return (op == OP_CALL || is_branch_opcode(op));
+}
+
+static inline uint8_t x86_reg_id(uint8_t hw_idx, bool is_64bit) {
+    return (is_64bit ? REG_RAX : REG_EAX) + (hw_idx & 0x0F);
+}
+
+static void dec_modrm_reg(DECODE_CTX *c, OPERAND *out) { *out = c->modrm_reg; }
+static void dec_modrm_rm(DECODE_CTX *c, OPERAND *out)  { *out = c->modrm_rm; }
+
+static void dec_op_reg(DECODE_CTX *c, OPERAND *out) {
+    uint8_t r = (c->op_word & 0x07) | ((c->rex & 1) ? 8 : 0);
+    *out = (OPERAND){ .type = OPER_REG, .base = x86_reg_id(r, true) };
+}
+
+static void dec_op_reg_var(DECODE_CTX *c, OPERAND *out) {
+    uint8_t r = (c->op_word & 0x07) | ((c->rex & 1) ? 8 : 0);
+    *out = (OPERAND){ .type = OPER_REG, .base = x86_reg_id(r, (c->rex & 0x08) != 0) };
+}
+
+static void dec_imm8(DECODE_CTX *c, OPERAND *out) {
+    *out = (OPERAND){ .type = OPER_IMM, .val = (int8_t)head_read8(c->head) };
+}
+
+static void dec_imm32(DECODE_CTX *c, OPERAND *out) {
+    *out = (OPERAND){ .type = OPER_IMM, .val = (int32_t)head_read32(c->head) };
+}
+
+static void dec_imm32_64(DECODE_CTX *c, OPERAND *out) {
+    bool is_64 = (c->rex & 0x08) != 0;
+    *out = (OPERAND){ .type = OPER_IMM, .val = is_64 ? (int64_t)head_read64(c->head) : (int64_t)head_read32(c->head) };
+}
+
+static void dec_rel8(DECODE_CTX *c, OPERAND *out) {
+    int8_t rel = (int8_t)head_read8(c->head);
+    *out = (OPERAND){ .type = OPER_ADDR, .val = (int64_t)(c->head->addr + rel) };
+}
+
+static void dec_rel32(DECODE_CTX *c, OPERAND *out) {
+    int32_t rel = (int32_t)head_read32(c->head);
+    *out = (OPERAND){ .type = OPER_ADDR, .val = (int64_t)(c->head->addr + rel) };
+}
+
+// --- Recettes Motorola 68000 ---
+// Décode un champ <ea> 68000 (mode sur 3 bits + reg sur 3 bits)
+// width = taille de l'opérande (1=.b, 2=.w, 4=.l) pour les immédiats #imm
+// Retourne le nombre d'octets d'extension lus après le mot d'opcode
+int decode_m68k_ea(const uint8_t *ext, uint8_t mode, uint8_t reg, uint8_t width, OPERAND *out) {
+    int consumed = 0;
+   
+    switch (mode) {
+        case 0: // Dn : Registre de données (d0..d7)
+            *out = (OPERAND){ .type = OPER_REG, .base = REG_D0 + (reg & 7)};
+            break;
+
+        case 1: // An : Registre d'adresse (a0..a7/sp)
+            *out = (OPERAND){ .type = OPER_REG, .base = REG_A0 + (reg & 7)};
+            break;
+
+        case 2: // (An) : Indirect registre d'adresse
+            *out = (OPERAND){ .type = OPER_MEM, .base = REG_A0 + (reg & 7)};
+            break;
+
+        case 3: // (An)+ : Post-incrément
+            *out = (OPERAND){ .type = OPER_MEM_POSTINC, .base = REG_A0 + (reg & 7)};
+            break;
+
+        case 4: // -(An) : Pré-décrément
+            *out = (OPERAND){ .type = OPER_MEM_PREDEC, .base = REG_A0 + (reg & 7)};
+            break;
+
+        case 5: { // d16(An) : Déplacement signé 16 bits
+            int16_t disp16 = (int16_t)((*ext << 8) | *(ext + 1));
+            consumed = 2;
+            *out = (OPERAND){ .type = OPER_MEM, .base = REG_A0 + (reg & 7), .val = disp16};
+            break;
+        }
+        case 6: { // d8(An, Xn.W/L) : Adresse indexée avec déplacement 8 bits signé
+            uint16_t brief = (uint16_t)((*ext << 8) | *(ext + 1));
+            consumed = 2;
+
+            int8_t disp8 = (int8_t)(brief & 0xFF);
+            uint8_t idx_reg = (brief >> 12) & 7;
+            uint8_t is_addr_reg = (brief >> 15) & 1; // 0 = Dn, 1 = An
+            // uint8_t is_long = (brief >> 11) & 1;  // 0 = .W, 1 = .L (si tu gères la taille de l'index)
+
+            *out = (OPERAND){
+                .type  = OPER_MEM,
+                .base  = REG_A0 + (reg & 7),
+                .index = (is_addr_reg ? REG_A0 : REG_D0) + idx_reg,
+                .scale = 1,
+                .val   = disp8
+            };
+            break;
+        }
+        case 7: // Modes spéciaux selon reg
+            if (reg == 0) { // Abs.W (adresse absolue 16 bits signée)
+                int16_t abs16 = (int16_t)((*ext << 8) | *(ext + 1));
+                consumed = 2;
+                *out = (OPERAND){ .type = OPER_ADDR, .val = abs16};
+            } else if (reg == 1) { // Abs.L (adresse absolue 32 bits)
+                uint32_t abs32 = ((uint32_t)*ext << 24) | ((uint32_t)*(ext + 1) << 16) |
+                                 ((uint32_t)*(ext + 2) << 8) | (uint32_t)*(ext + 3);
+                consumed = 4;
+                *out = (OPERAND){ .type = OPER_ADDR, .val = abs32};
+            } else if (reg == 2) { // d16(PC) : Relatif au PC
+                int16_t disp16 = (int16_t)((*ext << 8) | *(ext + 1));
+                consumed = 2;
+                *out = (OPERAND){ .type = OPER_MEM, .base = REG_M68K_PC, .val = disp16};
+            } else if (reg == 3) { // d8(PC, Xn.W/L) : Relatif au PC indexé
+                uint16_t brief = (uint16_t)((*ext << 8) | *(ext + 1));
+                consumed = 2;
+
+                int8_t disp8 = (int8_t)(brief & 0xFF);
+                uint8_t idx_reg = (brief >> 12) & 7;
+                uint8_t is_addr_reg = (brief >> 15) & 1;
+
+                *out = (OPERAND){
+                    .type  = OPER_MEM,
+                    .base  = REG_M68K_PC,
+                    .index = (is_addr_reg ? REG_A0 : REG_D0) + idx_reg,
+                    .scale = 1,
+                    .val   = disp8
+                };
+            }
+            else if (reg == 4) { // #imm : Valeur immédiate
+                if (width == 4) {
+                    uint32_t imm32 = ((uint32_t)*ext << 24) | ((uint32_t)*(ext + 1) << 16) |
+                                     ((uint32_t)*(ext + 2) << 8) | (uint32_t)*(ext + 3);
+                    consumed = 4;
+                    *out = (OPERAND){ .type = OPER_IMM, .val = imm32};
+                } else {
+                    uint16_t imm16 = (uint16_t)((*ext << 8) | *(ext + 1));
+                    consumed = 2;
+                    *out = (OPERAND){ .type = OPER_IMM, .val = (width == 1) ? (imm16 & 0xFF) : imm16};
+                }
+            }
+            break;
+
+        default:
+            *out = (OPERAND){ .type = OPER_IMM, .val = 0};
+            break;
+    }
+
+    return consumed;
+}
+
+static void dec_m68k_ea_src(DECODE_CTX *c, OPERAND *out) {
+    int used = decode_m68k_ea(c->head->next, (c->op_word >> 3) & 7, c->op_word & 7, c->width, out);
+    c->head->next += used; c->head->to_read -= used; c->head->addr += used;
+}
+
+static void dec_m68k_ea_dst(DECODE_CTX *c, OPERAND *out) {
+    int used = decode_m68k_ea(c->head->next, (c->op_word >> 6) & 7, (c->op_word >> 9) & 7, c->width, out);
+    c->head->next += used; c->head->to_read -= used; c->head->addr += used;
+}
+
+static void dec_m68k_dn(DECODE_CTX *c, OPERAND *out) {
+    *out = (OPERAND){ .type = OPER_REG, .base = REG_D0 + ((c->op_word >> 9) & 7) };
+}
+
+static void dec_m68k_an(DECODE_CTX *c, OPERAND *out) {
+    *out = (OPERAND){ .type = OPER_REG, .base = REG_A0 + ((c->op_word >> 9) & 7) };
+}
+
+static void dec_m68k_an_src(DECODE_CTX *c, OPERAND *out) {
+    *out = (OPERAND){ .type = OPER_REG, .base = REG_A0 + (c->op_word & 7) };
+}
+
+static void dec_m68k_imm8_q(DECODE_CTX *c, OPERAND *out) {
+    uint8_t q = (c->op_word >> 9) & 7;
+    *out = (OPERAND){ .type = OPER_IMM, .val = (q == 0) ? 8 : q };
+}
+
+static void dec_m68k_imm16(DECODE_CTX *c, OPERAND *out) {
+    *out = (OPERAND){ .type = OPER_IMM, .val = (int16_t)head_read16(c->head) };
+}
+
+static void dec_m68k_moveq(DECODE_CTX *c, OPERAND *out) {
+    *out = (OPERAND){ .type = OPER_IMM, .val = (int8_t)(c->op_word & 0xFF) };
+}
+
+static void dec_m68k_rel(DECODE_CTX *c, OPERAND *out) {
+    int8_t disp8 = (int8_t)(c->op_word & 0xFF);
+    if (disp8 == 0) {
+        int16_t disp16 = (int16_t)head_read16(c->head);
+        *out = (OPERAND){ .type = OPER_ADDR, .val = (int64_t)(c->start_addr + 2 + disp16) };
+    } else {
+        *out = (OPERAND){ .type = OPER_ADDR, .val = (int64_t)(c->start_addr + 2 + disp8) };
+    }
+}
+
+static void dec_m68k_imm32(DECODE_CTX *c, OPERAND *out) {
+    // Si tu as head_read32(c->head), utilise-le directement :
+    uint32_t hi = (uint16_t)head_read16(c->head);
+    uint32_t lo = (uint16_t)head_read16(c->head);
+    *out = (OPERAND){ .type = OPER_IMM, .val = (hi << 16) | lo };
+}
+
+static void dec_m68k_rel16(DECODE_CTX *c, OPERAND *out) {
+    uint32_t ext_addr = c->head->addr; 
+    int16_t disp = (int16_t)head_read16(c->head);
+    *out = (OPERAND){ .type = OPER_ADDR, .val = ext_addr + disp };
+}
+
+static void dec_m68k_dn_src(DECODE_CTX *c, OPERAND *out) {
+    // Utile pour dbra Dn, <label> où Dn est dans les bits 2..0 (et non 11..9)
+    *out = (OPERAND){ .type = OPER_REG, .base = REG_D0 + (c->op_word & 7) };
+}
+
+// Masque de registres 16 bits pour MOVEM (ex: 0xFFFE ou 0x7FFF)
+static void dec_m68k_regmask(DECODE_CTX *c, OPERAND *out) {
+    uint16_t mask = (uint16_t)head_read16(c->head);
+    // Si tu as un type OPER_REGMASK, utilise-le ici ; sinon OPER_IMM affiche déjà 0xfffe / 0x7fff proprement
+    *out = (OPERAND){ .type = OPER_IMM, .val = mask };
+}
+
+// Nombre de décalages immédiat (bits 11..9, où 0 signifie 8) pour LSL/LSR/ASL/ASR
+static void dec_m68k_shift_imm(DECODE_CTX *c, OPERAND *out) {
+    uint8_t cnt = (c->op_word >> 9) & 7;
+    *out = (OPERAND){ .type = OPER_IMM, .val = (cnt == 0) ? 8 : cnt };
+}
+
+typedef void (*ParamDecoder)(DECODE_CTX *ctx, OPERAND *out);
+
+const ParamDecoder PARAM_DECODERS[] = {
+    [ENC_MODRM_REG]      = dec_modrm_reg,
+    [ENC_MODRM_RM]       = dec_modrm_rm,
+    [ENC_OP_REG]         = dec_op_reg,
+    [ENC_OP_REG_VAR]     = dec_op_reg_var,
+    [ENC_IMM8]           = dec_imm8,
+    [ENC_IMM32]          = dec_imm32,
+    [ENC_IMM32_64]       = dec_imm32_64,
+    [ENC_REL8]           = dec_rel8,
+    [ENC_REL32]          = dec_rel32,
+
+    // Motorola 68000
+    [ENC_M68K_EA_SRC]    = dec_m68k_ea_src,
+    [ENC_M68K_EA_DST]    = dec_m68k_ea_dst,
+    [ENC_M68K_DN]        = dec_m68k_dn,
+    [ENC_M68K_AN]        = dec_m68k_an,
+    [ENC_M68K_AN_SRC]    = dec_m68k_an_src,
+    [ENC_M68K_IMM8_Q]    = dec_m68k_imm8_q,
+    [ENC_M68K_IMM16]     = dec_m68k_imm16,
+    [ENC_M68K_MOVEQ]     = dec_m68k_moveq,
+    [ENC_M68K_REL]       = dec_m68k_rel,
+    [ENC_M68K_IMM32]     = dec_m68k_imm32,
+    [ENC_M68K_REL16]     = dec_m68k_rel16,
+    [ENC_M68K_DN_SRC]    = dec_m68k_dn_src,
+    [ENC_M68K_REGMASK]   = dec_m68k_regmask,
+    [ENC_M68K_SHIFT_IMM] = dec_m68k_shift_imm,
+
+    // MOS 6502
+    [ENC_6502_A]         = dec_6502_a,
+    [ENC_6502_X]         = dec_6502_x,
+    [ENC_6502_Y]         = dec_6502_y,
+    [ENC_6502_SR]        = dec_6502_sr,
+    [ENC_6502_C_0]       = dec_6502_c0,
+    [ENC_6502_C_1]       = dec_6502_c1,
+    [ENC_6502_IMM]       = dec_6502_imm,
+    [ENC_6502_ZP]        = dec_6502_zp,
+    [ENC_6502_ZPX]       = dec_6502_zpx,
+    [ENC_6502_ZPY]       = dec_6502_zpy,
+    [ENC_6502_ABS]       = dec_6502_abs,
+    [ENC_6502_ABSX]      = dec_6502_absx,
+    [ENC_6502_ABSY]      = dec_6502_absy,
+    [ENC_6502_IND]       = dec_6502_ind,
+    [ENC_6502_REL]       = dec_6502_rel,
+
+    // Arduino AVR
+    [ENC_AVR_RD]         = dec_avr_rd,
+    [ENC_AVR_RD16]       = dec_avr_rd16,
+    [ENC_AVR_RR]         = dec_avr_rr,
+    [ENC_AVR_K8]         = dec_avr_k8,
+    [ENC_AVR_REL12]      = dec_avr_rel12,
+    [ENC_AVR_REL7]       = dec_avr_rel7,
+    [ENC_AVR_IO5]        = dec_avr_io5,
+    [ENC_AVR_IO6]        = dec_avr_io6,
+    [ENC_AVR_BIT3]       = dec_avr_bit3,
+    [ENC_AVR_BIT3_INV]   = dec_avr_bit3_inv,
+    [ENC_AVR_IO5]   = dec_avr_io5 
+    
+};
+
+/* =========================================================================
+ * 2. TABLES DE NOMS SÉPARÉES (Uniquement pour l'affichage)
+ * ========================================================================= */
+const char *MNEMONIC_NAMES[] = {
+    "", "db", "nop", "ret", "push", "pop",
+    "mov", "lea", "add", "sub", "and", "or", "xor", "cmp", "test",
+    "call", "jmp", "je", "jne", "jg", "jle"
+};
+
+/* =========================================================================
+ * 3. DÉCODEUR X86_64 NUMÉRIQUE
+ * ========================================================================= */
+
+
+int decode_modrm(const uint8_t *code, uint8_t rex, bool is_64bit, OPERAND *reg_op, OPERAND *rm_op) {
+    int offset = 0;
+    uint8_t modrm = code[offset++];
+    uint8_t mod = (modrm >> 6) & 0x03;
+    uint8_t reg = ((modrm >> 3) & 0x07) | ((rex & 0x04) ? 8 : 0);
+    uint8_t rm  = (modrm & 0x07)        | ((rex & 0x01) ? 8 : 0);
+
+    *reg_op = (OPERAND){ .type = OPER_REG, .base = x86_reg_id(reg, is_64bit) };
+
+    if (mod == 3) {
+        *rm_op = (OPERAND){ .type = OPER_REG, .base = x86_reg_id(rm, is_64bit) };
+        return offset;
+    }
+
+    OPERAND mem = { .type = OPER_MEM, .scale = 1 };
+
+    if ((rm & 0x07) == 4) {
+        uint8_t sib = code[offset++];
+        uint8_t scale = 1 << ((sib >> 6) & 0x03);
+        uint8_t index = ((sib >> 3) & 0x07) | ((rex & 0x02) ? 8 : 0);
+        uint8_t base  = (sib & 0x07)        | ((rex & 0x01) ? 8 : 0);
+        mem.base = x86_reg_id(base, true);
+        if ((index & 0x07) != 4) {
+            mem.index = x86_reg_id(index, true);
+            mem.scale = scale;
+        }
+    } else if (mod == 0 && (rm & 0x07) == 5) {
+        mem.base = REG_RIP;
+        mem.val  = *(const int32_t *)(code + offset);
+        offset += 4;
+        *rm_op = mem;
+        return offset;
+    } else {
+        mem.base = x86_reg_id(rm, true);
+    }
+
+    if (mod == 1) {
+        mem.val = (int8_t)code[offset++];
+    } else if (mod == 2) {
+        mem.val = *(const int32_t *)(code + offset);
+        offset += 4;
+    }
+
+    *rm_op = mem;
+    return offset;
+}
+
+enum { DEF_UNKNOWN = 0xFFFF };
+
+// Cherche un nom de symbole à une adresse donnée dans une section
+const char *find_symbol_name(const SymbolVec *syms, uint16_t sec_idx, uint64_t addr) {
+    for (size_t i = 0; i < syms->count; i++) {
+        if (syms->data[i].section_idx == sec_idx && syms->data[i].address == addr) {
+            return syms->data[i].symbol_name;
+        }
+    }
+    return NULL;
+}
+
+// Vérifie si une adresse est dans le vecteur de labels
+bool has_label(const AddrVec *labels, uint64_t addr) {
+    for (size_t i = 0; i < labels->count; i++) {
+        if (labels->data[i] == addr) return true;
+    }
+    return false;
+}
+
+// Passe 1 : Collecte toutes les cibles de sauts internes (loc_XXXX)
+void collect_labels(const InstructionVec *ivec, const SECTION *section, uint16_t sec_idx, const SymbolVec *syms, AddrVec *labels) {
+    for (size_t i = section->depart; i < ivec->count; i++) {
+        const INSTRUCTION *ins = &ivec->data[i];
+        if (i > section->depart && ins->address == 0) break;
+
+        if (is_branch_opcode(ins->opcode)) {
+            for (int k = 0; k < MAX_OPERANDS; k++) {
+                if (ins->ops[k].type == OPER_NONE) break;
+                if (ins->ops[k].type == OPER_ADDR) {
+                    uint64_t target = (uint64_t)ins->ops[k].val;
+
+                    if (target < section->size &&
+                        !find_symbol_name(syms, sec_idx, target) &&
+                        !has_label(labels, target)) {
+                        vec_push(labels, target);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/* =========================================================================
+ * 4. MOTEUR D'AFFICHAGE (Croise le vecteur IR et les tables de noms)
+ * ========================================================================= */
+int print_operand(const OPERAND *op) {
+    int col3_len =0;
+    
+    switch (op->type) {
+        case OPER_REG:
+            col3_len+=printf("%s", REG_NAMES[op->base]);
+            break;
+        case OPER_IMM:
+            if (op->val < 0) return printf("-0x%llx", (unsigned long long)(-op->val));
+            return printf("0x%llx", (unsigned long long)op->val);
+        case OPER_MEM_POSTINC:
+            return printf("(%s)+", REG_NAMES[op->base]);
+
+        case OPER_MEM_PREDEC:
+            return printf("-(%s)", REG_NAMES[op->base]);
+        case OPER_ADDR:
+            col3_len+=printf("0x%llx", (unsigned long long)op->val);
+            break;
+        case OPER_MEM:
+            col3_len+=printf("[%s", REG_NAMES[op->base]);
+            if (op->index != REG_NONE) {
+                col3_len+=printf(" + %s", REG_NAMES[op->index]);
+                if (op->scale > 1) col3_len+=printf("*%u", op->scale);
+            }
+            if (op->val > 0)      col3_len+=printf(" + 0x%llx", (unsigned long long)op->val);
+            else if (op->val < 0) col3_len+=printf(" - 0x%llx", (unsigned long long)(-op->val));
+            col3_len+=printf("]");
+            break;
+        default:
+            break;
+    }
+    return col3_len;
+}
+
+// Affiche un opérande en résolvant les symboles et loc_XXXX sur les sauts/appels
+int print_operand_resolved(const OPERAND *op, bool is_target, uint16_t sec_idx,
+                            const SymbolVec *syms, const AddrVec *labels) {
+    if (op->type == OPER_ADDR && is_target) {
+        uint64_t target = (uint64_t)op->val;
+        const char *sym_name = find_symbol_name(syms, sec_idx, target);
+
+        if (sym_name) {
+            
+            return printf("%s", sym_name);
+        }
+        if (has_label(labels, target)) {
+            
+            return printf("loc_%04llx", (unsigned long long)target);
+        }
+    }
+
+    // Sinon affichage standard (registres, immédiats, mémoire)
+    return print_operand(op);
+}
+
+static const RELOCATOR *find_reloc_in_ins(const RelocVec *relocs, uint16_t sec_idx, const INSTRUCTION *ins) {
+    if (!relocs) return NULL;
+    for (size_t i = 0; i < relocs->count; i++) {
+        const RELOCATOR *r = relocs->data + i;
+        if (r->src_section == sec_idx &&
+            r->patch_offset >= ins->address &&
+            r->patch_offset < ins->address + ins->size) {
+            return r;
+        }
+    }
+    return NULL;
+}
+
+static void print_variable(VARIABLE v, ARCH_LIFT_INFO arch) {
+    switch (v.space) {
+        case SPACE_CONST:
+            printf("0x%llx:%u", (unsigned long long)v.data, v.size);
+            break;
+
+        case SPACE_TEMP:
+            printf("t%llu:%u", (unsigned long long)(v.data / 8), v.size);
+            break;
+
+        case SPACE_REG: {
+            uint16_t slot = (uint16_t)(v.data / 8);
+
+            // 1. Flags universels (slots 20..23)
+            if (slot >= VM_FLAG_SLOT && slot <= VM_FLAG_SLOT + 3){
+                const char *flag_names[] = { "Z", "N", "C", "V" };
+                printf("%s", flag_names[slot - VM_FLAG_SLOT]);
+                break;
+            }
+            
+
+            // 2. Registres CPU recalés à partir de arch.reg_base
+            uint16_t reg_id = arch.reg_base + slot;
+            if (arch.reg_base == REG_RAX && v.size == 4 && reg_id <= REG_R15) {
+                reg_id = REG_EAX + slot; // Affiche eax:4 au lieu de rax:4
+            }
+
+            const char *name = (reg_id < REG_COUNT) ? REG_NAMES[reg_id] : "reg";
+            printf("%s:%u", name, v.size);
+            break;
+        }
+
+        case SPACE_RAM:
+            printf("RAM[0x%llx]:%u", (unsigned long long)v.data, v.size);
+            break;
+    }
+}
+
+static const char *UOP_NAMES[] = {
+    [UOP_NOP]   = "NOP",   [UOP_COPY]    = "COPY",  [UOP_LOAD] = "LOAD",  [UOP_STORE] = "STORE",
+    [UOP_ADD]   = "ADD",   [UOP_SUB]     = "SUB",   [UOP_MUL]  = "MUL",   [UOP_DIV]   = "DIV",
+    [UOP_SDIV]  = "SDIV",  [UOP_REM]     = "REM",   [UOP_SREM] = "SREM",  [UOP_AND]   = "AND",
+    [UOP_OR]    = "OR",    [UOP_XOR]     = "XOR",   [UOP_SHL]  = "SHL",   [UOP_SHR]   = "SHR",
+    [UOP_SAR]   = "SAR",   [UOP_EQ]      = "EQ",    [UOP_LT]   = "LT",    [UOP_SLT]   = "SLT",
+    [UOP_JMP]   = "JMP",   [UOP_CBRANCH] = "CBRANCH"
+};
+
+void print_ir(const Instructions *ir, ARCH_LIFT_INFO arch) {
+    for (size_t i = 0; i < ir->count; i++) {
+        const OPERATION *op = ir->data + i;
+        printf("                                   | "); // Aligné sous la colonne mnémonique
+
+        if (op->op == UOP_STORE) {
+            printf("STORE RAM[");
+            print_variable(op->in0,arch);
+            printf("] = ");
+            print_variable(op->in1,arch);
+        } else if (op->op == UOP_JMP) {
+            printf("JMP ");
+            print_variable(op->in0,arch);
+        } else if (op->op == UOP_CBRANCH) {
+            printf("IF (");
+            print_variable(op->in0,arch);
+            printf(") GOTO ");
+            print_variable(op->in1,arch);
+        } else {
+            print_variable(op->out,arch);
+            printf(" = %s(", UOP_NAMES[op->op]);
+            print_variable(op->in0,arch);
+            if (op->in1.size > 0) {
+                printf(", ");
+                print_variable(op->in1,arch);
+            }
+            printf(")");
+        }
+        printf("\n");
+    }
+}
+
+void lift_instruction(const INSTRUCTION *ins, const INSTRUCTION_DEF *lexicon,
+                      ARCH_LIFT_INFO arch, Instructions *ir) {
+    if (!ins || ins->def_idx == DEF_UNKNOWN || !lexicon) return;
+    const INSTRUCTION_DEF *def = &lexicon[ins->def_idx];
+
+    uint8_t width = (def->width > 0) ? def->width : arch.ptr_size;
+    // Détection registre 32-bit x86 (eax..r15d)
+    const OPERAND *op0 = ins->ops + 0;
+    const OPERAND *op1 = ins->ops + 1;
+    const OPERAND *op2 = ins->ops + 2;
+
+    if ((op0->type == OPER_REG && op0->base >= REG_EAX && op0->base <= REG_R15D) ||
+        (op1->type == OPER_REG && op1->base >= REG_EAX && op1->base <= REG_R15D)) {
+        width = 4;
+    }
+
+    uint16_t tmp_cnt = 0;
+    VARIABLE none = {0}, dst_ea = {0};
+    bool is_lea    = (ins->opcode == UOP_LEA);
+    bool is_branch = is_branch_or_call(ins->opcode);
+
+    // Lecture 100 % canonique : op0 = dst, op1 = src1, op2 = src2
+    VARIABLE dst  = lift_operand(op0, width, arch.ptr_size, true,    is_branch, ir, &tmp_cnt, &dst_ea);
+    VARIABLE src1 = lift_operand(op1, width, arch.ptr_size, !is_lea, is_branch, ir, &tmp_cnt, NULL);
+    VARIABLE src2 = lift_operand(op2, width, arch.ptr_size, true,    is_branch, ir, &tmp_cnt, NULL);
+
+    VARIABLE flag_z = var_reg(1, REG_FLAG_Z);
+    VARIABLE flag_n = var_reg(1, REG_FLAG_N);
+    VARIABLE sp     = var_reg(arch.ptr_size, arch.sp_reg);
+    VARIABLE res    = none;
+
+    switch (ins->opcode) {
+        case UOP_NOP:
+        case UOP_DB:
+            break;
+
+        case UOP_COPY:
+        case UOP_LEA:
+            if (def->flags == FL_C) {
+                emit_op(ir, UOP_COPY, var_reg(1, REG_FLAG_C), dst, none);
+            } else {
+                res = src1;
+                if (dst_ea.size > 0) emit_op(ir, UOP_STORE, none, dst_ea, src1);
+                else                 emit_op(ir, UOP_COPY,  dst,  src1,   none);
+            }
+            break;
+
+        case UOP_SWAP: {
+            VARIABLE hi = var_temp(4, tmp_cnt++), lo = var_temp(4, tmp_cnt++);
+            emit_op(ir, UOP_SHL, hi, dst, var_const(4, 16));
+            emit_op(ir, UOP_SHR, lo, dst, var_const(4, 16));
+            emit_op(ir, UOP_OR,  dst, hi, lo);
+            res = dst;
+            break;
+        }
+
+        case UOP_EXT: {
+            uint8_t shift = (width == 2) ? 24 : 16;
+            VARIABLE t0 = var_temp(4, tmp_cnt++);
+            emit_op(ir, UOP_SHL, t0,  dst, var_const(4, shift));
+            emit_op(ir, UOP_SAR, dst, t0,  var_const(4, shift));
+            res = dst;
+            break;
+        }
+
+        case UOP_ADD: case UOP_SUB: case UOP_MUL: case UOP_DIV: case UOP_SDIV:
+        case UOP_AND: case UOP_OR:  case UOP_XOR:
+        case UOP_SHL: case UOP_SHR: case UOP_SAR: {
+            VARIABLE a = (src2.size > 0) ? src1 : dst;
+            VARIABLE b = (src2.size > 0) ? src2 : (src1.size > 0 ? src1 : var_const(width, 1));
+            res = (dst_ea.size > 0) ? var_temp(width, tmp_cnt++) : dst;
+            emit_op(ir, ins->opcode, res, a, b);
+            if (dst_ea.size > 0) emit_op(ir, UOP_STORE, none, dst_ea, res);
+            break;
+        }
+
+        case UOP_CMP:
+        case UOP_TEST: {
+            VARIABLE b = (ins->opcode == UOP_TEST && src1.size == 0) ? var_const(width, 0) : src1;
+            uint8_t op = (ins->opcode == UOP_TEST && src1.size > 0) ? UOP_AND : UOP_SUB;
+            res = var_temp(width, tmp_cnt++);
+            emit_op(ir, op, res, dst, b);
+            break;
+        }
+
+        case UOP_PUSH:
+            emit_op(ir, UOP_SUB,   sp,   sp, var_const(arch.ptr_size, arch.ptr_size));
+            emit_op(ir, UOP_STORE, none, sp, dst);
+            break;
+
+        case UOP_POP:
+            emit_op(ir, UOP_LOAD, dst, sp, none);
+            emit_op(ir, UOP_ADD,  sp,  sp, var_const(arch.ptr_size, arch.ptr_size));
+            break;
+
+        case UOP_JMP:
+            emit_op(ir, UOP_JMP, none, dst, none);
+            break;
+
+        case UOP_JE:
+            emit_op(ir, UOP_CBRANCH, none, flag_z, dst);
+            break;
+
+        case UOP_JNE: {
+            VARIABLE not_z = var_temp(1, tmp_cnt++);
+            emit_op(ir, UOP_XOR, not_z, flag_z, var_const(1, 1));
+            emit_op(ir, UOP_CBRANCH, none, not_z, dst);
+            break;
+        }
+
+        case UOP_JL:
+            emit_op(ir, UOP_CBRANCH, none, flag_n, dst);
+            break;
+
+        case UOP_JGE: {
+            VARIABLE not_n = var_temp(1, tmp_cnt++);
+            emit_op(ir, UOP_XOR, not_n, flag_n, var_const(1, 1));
+            emit_op(ir, UOP_CBRANCH, none, not_n, dst);
+            break;
+        }
+
+        case UOP_JG: {
+            VARIABLE z_or_n = var_temp(1, tmp_cnt++), ok = var_temp(1, tmp_cnt++);
+            emit_op(ir, UOP_OR,  z_or_n, flag_z, flag_n);
+            emit_op(ir, UOP_XOR, ok,     z_or_n, var_const(1, 1));
+            emit_op(ir, UOP_CBRANCH, none, ok, dst);
+            break;
+        }
+
+        case UOP_JLE: {
+            VARIABLE ok = var_temp(1, tmp_cnt++);
+            emit_op(ir, UOP_OR, ok, flag_z, flag_n);
+            emit_op(ir, UOP_CBRANCH, none, ok, dst);
+            break;
+        }
+
+        case UOP_DBRA: {
+            // Après normalisation 68000 : op0 (dst) = cible 0x46, op1 (src1) = compteur d1
+            emit_op(ir, UOP_SUB, src1, src1, var_const(2, 1));
+            VARIABLE is_end = var_temp(1, tmp_cnt++), loop_ok = var_temp(1, tmp_cnt++);
+            emit_op(ir, UOP_EQ,  is_end,  src1, var_const(2, 0xFFFF));
+            emit_op(ir, UOP_XOR, loop_ok, is_end, var_const(1, 1));
+            emit_op(ir, UOP_CBRANCH, none, loop_ok, dst);
+            break;
+        }
+
+        case UOP_CALL:
+            emit_op(ir, UOP_SUB,   sp,   sp, var_const(arch.ptr_size, arch.ptr_size));
+            emit_op(ir, UOP_STORE, none, sp, var_const(arch.ptr_size, ins->address + ins->size));
+            emit_op(ir, UOP_JMP,   none, dst, none);
+            break;
+
+        case UOP_RET: {
+            VARIABLE ret_addr = var_temp(arch.ptr_size, tmp_cnt++);
+            emit_op(ir, UOP_LOAD, ret_addr, sp, none);
+            emit_op(ir, UOP_ADD,  sp, sp, var_const(arch.ptr_size, arch.ptr_size));
+            emit_op(ir, UOP_JMP,  none, ret_addr, none);
+            break;
+        }
+    }
+
+    // Mise à jour universelle des flags selon def->flags !
+    if (res.size > 0 && (def->flags & FL_Z)) emit_op(ir, UOP_EQ,  flag_z, res, var_const(width, 0));
+    if (res.size > 0 && (def->flags & FL_N)) emit_op(ir, UOP_SLT, flag_n, res, var_const(width, 0));
+}
+
+void print_section_disasm(const LECTURE_HEAD *head, const uint8_t *sec_bytes, const SECTION *section, uint16_t sec_idx,
+                          const RelocVec *tr, const InstructionVec *ivec, const SymbolVec *syms,
+                          const INSTRUCTION_DEF *lexicon) {
+    AddrVec labels = {0};
+    Instructions ir = {0};
+    collect_labels(ivec, section, sec_idx, syms, &labels);
+
+    for (size_t i = section->depart; i < ivec->count; i++) {
+        const INSTRUCTION *ins = &ivec->data[i];
+        if (i > section->depart && ins->address == 0) break;
+
+        // 1. En-tête de fonction si un symbole pointe ici
+        const char *fn_name = find_symbol_name(syms, sec_idx, ins->address);
+        if (fn_name) {
+            printf("\n; =============== SUBROUTINE: %s ===============\n", fn_name);
+            printf("%s:\n", fn_name);
+        }
+        // 2. Sinon label local si un saut pointe ici
+        else if (has_label(&labels, ins->address)) {
+            printf("loc_%04llx:\n", (unsigned long long)ins->address);
+        }
+
+        // Colonne 1 : Adresse
+        printf("  0x%04llx:  ", (unsigned long long)ins->address);
+
+        // Colonne 2 : Octets hexa bruts
+        for (uint8_t b = 0; b < 8; b++) {
+            if (b < ins->size) printf("%02X ", *(sec_bytes + ins->address + b));
+            else               printf("   ");
+        }
+
+        // Colonne 3 : Mnémonique (depuis le lexique) + Opérandes résolus
+        bool known = (ins->def_idx != DEF_UNKNOWN && lexicon != NULL);
+        const char *mnem = known ? (lexicon + ins->def_idx)->name : "db";
+        bool is_target = is_branch_or_call(ins->opcode);
+
+        int col3_len = printf("  %-6s ", mnem);
+
+        const RELOCATOR *rel = find_reloc_in_ins(tr, sec_idx, ins);
+
+        int printed_ops = 0;
+        bool swap_display = (lexicon == LEXICON_M68K && (ins->ops + 1)->type != OPER_NONE);
+        for (int k = 0; k < MAX_OPERANDS; k++) {
+            int idx = (swap_display && k < 2) ? (1 - k) : k;
+            const OPERAND *op = ins->ops + idx;
+            if (op->type == OPER_NONE) break;
+            if (op->implicit) continue; 
+            if (printed_ops++ > 0) col3_len += printf(", ");
+
+            if (rel && op->type == OPER_ADDR) {
+                const char *rsym = find_symbol_name(syms, rel->dst_section, (uint64_t)op->val);
+                if (rsym) col3_len += printf("%s", rsym);
+                else      col3_len += printf("sec%u+0x%llx", rel->dst_section, (unsigned long long)op->val);
+            } else {
+                col3_len += print_operand_resolved(op, is_target, sec_idx, syms, &labels);
+            }
+        }
+
+        
+        // 2. On complète jusqu'à la colonne 32 (par exemple) avec des espaces avant le ';'
+        if (known && *(lexicon + ins->def_idx)->info != '\0') {
+        int pad = (col3_len < 32) ? (32 - col3_len) : 2;
+        printf("%*s; %s", pad, "", (lexicon + ins->def_idx)->info);
+        }
+
+        printf("\n");
+        // Génération et affichage des micro-opérations (IR / P-Code)
+       
+        ARCH_LIFT_INFO arch = head->ali;
+        ir.count = 0; // On remet le compteur à zéro sans réallouer
+        lift_instruction(ins, lexicon, arch, &ir);
+        print_ir(&ir,head->ali);
+        
+    }
+
+    vec_free(&ir);
+    vec_free(&labels);
+}
+/// @brief 
+/// @param raw_code 
+/// @param vec 
+void print_ir_vector(const uint8_t *raw_code, const InstructionVec *vec) {
+    for (size_t i = 0; i < vec->count; i++) {
+        const INSTRUCTION *ins = &vec->data[i];
+
+        // Colonne 1 : Adresse
+        printf("0x%04llx:  ", (unsigned long long)ins->address);
+
+        // Colonne 2 : Octets hexa bruts
+        for (uint8_t b = 0; b < 8; b++) {
+            if (b < ins->size) printf("%02X ", raw_code[ins->address + b]);
+            else               printf("   ");
+        }
+
+        // Colonne 3 : Mnémonique + Opérandes
+        printf("  %s", MNEMONIC_NAMES[ins->opcode]);
+        if (ins->ops[OP_DST].type != OPER_NONE) {
+            printf(" ");
+            print_operand(&ins->ops[OP_DST]);
+        }
+        if (ins->ops[OP_SRC].type != OPER_NONE) {
+            printf(", ");
+            print_operand(&ins->ops[OP_SRC]);
+        }
+        printf("\n");
+    }
+}
+
+/// @brief Fais la liste de tous les symboles
+/// @param buf Le buffer du fichier décompiler
+/// @param symvec Un vecteur des symboles
+void parse_symbols(const uint8_t *buf, SymbolVec *symvec) {
+    // 1. Cas ELF (.o)
+    if (*buf == 0x7F && *(buf + 1) == 'E' && *(buf + 2) == 'L' && *(buf + 3) == 'F') {
+        uint64_t shoff     = *(const uint64_t *)(buf + 0x28);
+        uint16_t shentsize = *(const uint16_t *)(buf + 0x3A);
+        uint16_t shnum     = *(const uint16_t *)(buf + 0x3C);
+
+        for (uint16_t i = 0; i < shnum; i++) {
+            const uint8_t *sh = buf + shoff + (size_t)i * shentsize;
+            if (*(const uint32_t *)(sh + 4) == 2 /* SHT_SYMTAB */) {
+                uint32_t link     = *(const uint32_t *)(sh + 40);
+                const uint8_t *str_sh = buf + shoff + (size_t)link * shentsize;
+                const char *strtab    = (const char *)(buf + *(const uint64_t *)(str_sh + 0x18));
+
+                const uint8_t *sym = buf + *(const uint64_t *)(sh + 0x18);
+                size_t count = *(const uint64_t *)(sh + 0x20) / 24;
+
+                for (size_t j = 0; j < count; j++, sym += 24) {
+                    uint8_t info  = *(sym + 4);
+                    uint16_t shndx = *(const uint16_t *)(sym + 6);
+                    if ((info & 0x0F) == 2 /* STT_FUNC */ && shndx != 0) {
+                        SYMBOL s = {
+                            .address     = *(const uint64_t *)(sym + 8),
+                            .section_idx = shndx
+                        };
+                        strncpy(s.symbol_name, strtab + *(const uint32_t *)sym, SYM_NAME_LEN - 1);
+                        vec_push(symvec, s);
+                    }
+                }
+            }
+        }
+    }
+    // 2. Cas COFF (.obj)
+    else if (*(const uint16_t *)buf == 0x8664 || *(const uint16_t *)buf == 0x014C) {
+        uint32_t sym_off  = *(const uint32_t *)(buf + 8);
+        uint32_t sym_num  = *(const uint32_t *)(buf + 12);
+        const uint8_t *sym = buf + sym_off;
+        const char *strtab = (const char *)(sym + (size_t)sym_num * 18);
+
+        for (uint32_t i = 0; i < sym_num; i++) {
+            const uint8_t *cur = sym + (size_t)i * 18;
+            int16_t sec_num    = *(const int16_t *)(cur + 12);
+            uint8_t storage    = *(cur + 16);
+            uint8_t aux        = *(cur + 17);
+
+            if (sec_num > 0 && (storage == 2 || storage == 3)) {
+                SYMBOL s = {
+                    .address     = *(const uint32_t *)(cur + 8),
+                    .section_idx = (uint16_t)(sec_num - 1)
+                };
+                if (*(const uint32_t *)cur == 0) {
+                    strncpy(s.symbol_name, strtab + *(const uint32_t *)(cur + 4), SYM_NAME_LEN - 1);
+                } else {
+                    memcpy(s.symbol_name, cur, 8);
+                }
+                if (*s.symbol_name != '.') vec_push(symvec, s);
+            }
+            i += aux; // Sauter les symboles auxiliaires
+        }
+    }
+}
+
+static inline uint16_t u16_le(const uint8_t *p) { return (uint16_t)(*p | (*(p + 1) << 8)); }
+static inline uint32_t u32_le(const uint8_t *p) { return (uint32_t)(*p | (*(p + 1) << 8) | (*(p + 2) << 16) | (*(p + 3) << 24)); }
+static inline uint32_t u32_be(const uint8_t *p) { return (uint32_t)((*p << 24) | (*(p + 1) << 16) | (*(p + 2) << 8) | *(p + 3)); }
+
+// Helper commun pour PE (.exe) et COFF (.obj)
+static void parse_coff_section_table(const uint8_t *sec, uint16_t num_secs, SectionVec *svec) {
+    for (uint16_t i = 0; i < num_secs; i++, sec += 40) {
+        uint32_t virt_size = u32_le(sec + 8);
+        uint32_t raw_size  = u32_le(sec + 16);
+        SECTION s = {
+        .position = u32_le(sec + 20),
+        .size     = (virt_size > 0 && virt_size < raw_size) ? virt_size : raw_size
+        };
+        memcpy(s.section_name, sec, 8);
+        vec_push(svec, s);
+    }
+}
+
+void parse_sections(const uint8_t *buf, size_t fsize, SectionVec *svec,SymbolVec *symvec,RelocVec *relvec) {
+    if (!buf || fsize == 0) return;
+
+    uint32_t magic_be = u32_be(buf);
+
+    // 1. ELF (.o / ELF64)
+    if (magic_be == 0x7F454C46) {
+        uint64_t shoff     = *(const uint64_t *)(buf + 0x28);
+        uint16_t shentsize = u16_le(buf + 0x3A);
+        uint16_t shnum     = u16_le(buf + 0x3C);
+        uint16_t shstrndx  = u16_le(buf + 0x3E);
+
+        const uint8_t *shstr_hdr = buf + shoff + (size_t)shstrndx * shentsize;
+        const char *shstrtab     = (const char *)(buf + *(const uint64_t *)(shstr_hdr + 0x18));
+
+        for (uint16_t i = 0; i < shnum; i++) {
+            const uint8_t *sh = buf + shoff + (size_t)i * shentsize;
+            SECTION s = {
+                .position = (size_t)(*(const uint64_t *)(sh + 0x18)),
+                .size     = (size_t)(*(const uint64_t *)(sh + 0x20))
+            };
+            strncpy(s.section_name, shstrtab + u32_le(sh), SEC_NAME_LEN - 1);
+            vec_push(svec, s);
+        }
+    }
+    // 2. PE Windows (.exe / .dll) : "MZ" + "PE\0\0"
+    else if (u16_le(buf) == 0x5A4D && fsize >= 0x40) {
+        uint32_t pe_off = u32_le(buf + 0x3C);
+        if (pe_off + 24 <= fsize && u32_le(buf + pe_off) == 0x00004550) {
+            uint16_t num_secs = u16_le(buf + pe_off + 6);
+            uint16_t opt_size = u16_le(buf + pe_off + 20);
+            parse_coff_section_table(buf + pe_off + 24 + opt_size, num_secs, svec);
+        }
+    }
+    // 3. Amiga Hunk (68000) : HUNK_HEADER (0x3F3)
+    else if (magic_be == 0x000003F3 || magic_be == 0x000003E7) {
+        size_t pos = 4;
+        if (magic_be == 0x000003E7) {
+            // HUNK_UNIT : sauter le nom de l'unité (longueur en longwords)
+            uint32_t ulen = u32_be(buf + pos);
+            pos += 4 + (size_t)ulen * 4;
+        } else {
+            // HUNK_HEADER : sauter les bibliothèques résidentes + table de tailles
+            while (pos + 4 <= fsize) {
+                uint32_t len = u32_be(buf + pos);
+                pos += 4;
+                if (len == 0) break;
+                pos += (size_t)len * 4;
+            }
+            uint32_t num_hunks = u32_be(buf + pos);
+            pos += 12 + (size_t)num_hunks * 4;
+        }
+
+        uint16_t cur_sec_idx = 0; // Avant la boucle while
+        // Lecture séquentielle des blocs Hunk
+        while (pos + 4 <= fsize) {
+            uint32_t hunk_type = u32_be(buf + pos) & 0x3FFFFFFF; // Masque les flags mémoire CHIP/FAST
+            pos += 4;
+
+            if (hunk_type == 0x3E9 /* HUNK_CODE */ || hunk_type == 0x3EA /* HUNK_DATA */) {
+                uint32_t byte_len = u32_be(buf + pos) * 4;
+                pos += 4;
+                SECTION s = { .position = pos, .size = byte_len };
+                strcpy(s.section_name, (hunk_type == 0x3E9) ? ".text" : ".data");
+                vec_push(svec, s);
+                cur_sec_idx = (uint16_t)(svec->count - 1);
+                pos += byte_len;
+            } else if (hunk_type == 0x3EB /* HUNK_BSS */) {
+                // Zone mémoire non initialisée : 1 mot de taille (en longwords), 0 octet sur disque
+                pos += 4;
+            } else if (hunk_type == 0x3EC /* HUNK_RELOC32 */) {
+                while (pos + 4 <= fsize) {
+                    uint32_t count = u32_be(buf + pos);
+                    pos += 4;
+                    if (count == 0) break;
+
+                    if (pos + 4 > fsize) break;
+                    uint32_t target_hunk = u32_be(buf + pos);
+                    pos += 4;
+
+                    for (uint32_t r = 0; r < count && pos + 4 <= fsize; r++) {
+                        uint32_t rel_off = u32_be(buf + pos);
+                        pos += 4;
+                        if (relvec) {
+                            RELOCATOR rel = {
+                                .src_section  = cur_sec_idx,
+                                .patch_offset = (uint64_t)rel_off,
+                                .dst_section  = (uint16_t)target_hunk
+                            };
+                            vec_push(relvec, rel);
+                        }
+                    }
+                }
+            } else if (hunk_type == 0x3F0 /* HUNK_SYMBOL */) {
+                while (pos + 4 <= fsize) {
+                    uint32_t name_len = u32_be(buf + pos);
+                    pos += 4;
+                    if (name_len == 0) break;
+
+                    size_t byte_name_len = (size_t)name_len * 4;
+                    if (pos + byte_name_len + 4 > fsize) break;
+
+                    SYMBOL sym = {
+                        .section_idx = cur_sec_idx,
+                        .address     = u32_be(buf + pos + byte_name_len)
+                    };
+
+                    size_t copy_len = (byte_name_len < SYM_NAME_LEN - 1) ? byte_name_len : (SYM_NAME_LEN - 1);
+                    memcpy(sym.symbol_name, buf + pos, copy_len);
+                    *(sym.symbol_name + copy_len) = '\0';
+
+                    vec_push(symvec, sym);
+                    pos += byte_name_len + 4;
+                }
+            } else if (hunk_type == 0x3F1 /* HUNK_DEBUG */) {
+                // Bloc de debug : 1 mot de longueur (en longwords) suivi des données
+                uint32_t dbg_len = u32_be(buf + pos);
+                pos += 4 + (size_t)dbg_len * 4;
+            } else if (hunk_type == 0x3F2 /* HUNK_END */) {
+                // Fin du hunk courant, on passe au suivant
+            } else if (hunk_type == 0x3E8 /* HUNK_NAME */ || hunk_type == 0x3F1 /* HUNK_DEBUG */) {
+                // Bloc de nom ou de debug : 1 mot de longueur (en longwords) suivi des données
+                uint32_t len = u32_be(buf + pos);
+                pos += 4 + (size_t)len * 4;
+            } else if (hunk_type == 0x3EF /* HUNK_EXT */) {
+                // Table des symboles externes / définis dans un fichier .o
+                while (pos + 4 <= fsize) {
+                    uint32_t ext_hdr = u32_be(buf + pos);
+                    pos += 4;
+                    if (ext_hdr == 0) break;
+
+                    uint8_t  ext_type = (uint8_t)(ext_hdr >> 24);
+                    uint32_t name_len = ext_hdr & 0x00FFFFFF;
+                    size_t   byte_name_len = (size_t)name_len * 4;
+                    if (pos + byte_name_len > fsize) break;
+
+                    if (ext_type == 1 /* EXT_DEF : symbole défini ici */) {
+                        SYMBOL sym = {
+                            .section_idx = cur_sec_idx,
+                            .address     = u32_be(buf + pos + byte_name_len)
+                        };
+                        size_t copy_len = (byte_name_len < SYM_NAME_LEN - 1) ? byte_name_len : (SYM_NAME_LEN - 1);
+                        memcpy(sym.symbol_name, buf + pos, copy_len);
+                        *(sym.symbol_name + copy_len) = '\0';
+                        vec_push(symvec, sym);
+                        pos += byte_name_len + 4;
+                    } else if (ext_type >= 128 /* EXT_REF32 / REF16 / REF8 : références externes */) {
+                        pos += byte_name_len;
+                        uint32_t ref_count = u32_be(buf + pos);
+                        pos += 4 + (size_t)ref_count * 4;
+                    } else {
+                        pos += byte_name_len + 4;
+                    }
+                }
+            }
+            
+        }
+    }
+    // 4. COFF brut (.obj Windows)
+    else if (u16_le(buf) == 0x8664 || u16_le(buf) == 0x014C) {
+        uint16_t num_secs = u16_le(buf + 2);
+        uint16_t opt_size = u16_le(buf + 16);
+        parse_coff_section_table(buf + 20 + opt_size, num_secs, svec);
+    }else {
+        SECTION s = {
+            .position = 0,
+            .size     = fsize
+        };
+        strcpy(s.section_name, ".text");
+        vec_push(svec, s);
+    }
+}
+
+// Renvoie le pointeur vers les octets de .text et écrit sa taille dans *out_size
+const uint8_t *find_text_section(const uint8_t *buf, size_t *out_size) {
+    *out_size = 0;
+
+    // 1. Cas ELF (.o) : Magic 0x7F 'E' 'L' 'F'
+    if (*buf == 0x7F && *(buf + 1) == 'E' && *(buf + 2) == 'L' && *(buf + 3) == 'F') {
+        uint64_t shoff     = *(const uint64_t *)(buf + 0x28);
+        uint16_t shentsize = *(const uint16_t *)(buf + 0x3A);
+        uint16_t shnum     = *(const uint16_t *)(buf + 0x3C);
+        uint16_t shstrndx  = *(const uint16_t *)(buf + 0x3E);
+
+        const uint8_t *shstr_hdr = buf + shoff + (size_t)shstrndx * shentsize;
+        const char *shstrtab     = (const char *)(buf + *(const uint64_t *)(shstr_hdr + 0x18));
+
+        for (uint16_t i = 0; i < shnum; i++) {
+            const uint8_t *sh = buf + shoff + (size_t)i * shentsize;
+            uint32_t name_off = *(const uint32_t *)sh;
+            if (strcmp(shstrtab + name_off, ".text") == 0) {
+                *out_size = (size_t)(*(const uint64_t *)(sh + 0x20));
+                return buf + *(const uint64_t *)(sh + 0x18);
+            }
+        }
+    }
+    // 2. Cas COFF (.obj Windows) : Machine x64 (0x8664) ou x86 (0x014C)
+    else if (*(const uint16_t *)buf == 0x8664 || *(const uint16_t *)buf == 0x014C || *(const uint16_t *)buf == 0x5A4D) {
+        uint16_t num_secs = *(const uint16_t *)(buf + 2);
+        uint16_t opt_size = *(const uint16_t *)(buf + 16);
+        const uint8_t *sec = buf + 20 + opt_size; // Chaque section fait 40 octets
+
+        for (uint16_t i = 0; i < num_secs; i++, sec += 40) {
+            if (strncmp((const char *)sec, ".text", 5) == 0) {
+                *out_size = *(const uint32_t *)(sec + 16);
+                return buf + *(const uint32_t *)(sec + 20);
+            }
+        }
+    }
+
+    return NULL;
+}
+
+static inline uint16_t read_u16_le(const uint8_t *p) {
+    return (uint16_t)(*p | (*(p + 1) << 8));
+}
+
+static inline uint32_t read_u32_le(const uint8_t *p) {
+    return (uint32_t)(*p | (*(p + 1) << 8) | (*(p + 2) << 16) | (*(p + 3) << 24));
+}
+
+static inline uint32_t read_u32_be(const uint8_t *p) {
+    return (uint32_t)((*p << 24) | (*(p + 1) << 16) | (*(p + 2) << 8) | *(p + 3));
+}
+
+static ArchType map_coff_machine(uint16_t machine, uint8_t *is_64) {
+    switch (machine) {
+        case 0x8664: *is_64 = 1; return ARCH_X86_64;
+        case 0x014C: *is_64 = 0; return ARCH_X86;
+        case 0xAA64: *is_64 = 1; return ARCH_ARM64;
+        default:     return ARCH_UNKNOWN;
+    }
+}
+
+BinaryInfo detect_binary(const uint8_t *buf, size_t size) {
+    BinaryInfo info = {0};
+    if (!buf || size < 20) return info;
+
+    uint32_t magic_be = read_u32_be(buf);
+    uint32_t magic_le = read_u32_le(buf);
+
+    // 1. ELF : 0x7F 'E' 'L' 'F' (0x7F454C46 en Big Endian)
+    if (magic_be == 0x7F454C46) {
+        info.format        = FMT_ELF;
+        info.is_64bit      = (*(buf + 4) == 2); // EI_CLASS: 1 = 32-bit, 2 = 64-bit
+        info.is_big_endian = (*(buf + 5) == 2); // EI_DATA:  1 = LE, 2 = BE
+
+        uint16_t e_machine = info.is_big_endian
+                           ? (uint16_t)((*(buf + 18) << 8) | *(buf + 19))
+                           : read_u16_le(buf + 18);
+
+        if (e_machine == 0x3E)      info.arch = ARCH_X86_64;
+        else if (e_machine == 0x03) info.arch = ARCH_X86;
+        else if (e_machine == 0x04) info.arch = ARCH_M68K;
+        else if (e_machine == 0xB7) info.arch = ARCH_ARM64;
+        return info;
+    }
+
+    // 2. Amiga Hunk : HUNK_HEADER (0x000003F3) pour un exécutable ou HUNK_UNIT (0x000003E7) pour un .o Amiga
+    if (magic_be == 0x000003F3 || magic_be == 0x000003E7) {
+        info.format        = FMT_AMIGA_HUNK;
+        info.arch          = ARCH_M68K;
+        info.is_big_endian = 1;
+        info.is_64bit      = 0;
+        return info;
+    }
+
+    // 3. Mach-O (macOS) : 0xFEEDFACE (32-bit) / 0xFEEDFACF (64-bit) / 0xCAFEBABE (Universal Fat)
+    if (magic_le == 0xFEEDFACE || magic_le == 0xFEEDFACF || magic_be == 0xCAFEBABE) {
+        info.format   = FMT_MACHO;
+        info.is_64bit = (magic_le == 0xFEEDFACF);
+        uint32_t cputype = read_u32_le(buf + 4);
+        if (cputype == 0x01000007)      info.arch = ARCH_X86_64;
+        else if (cputype == 0x0100000C) info.arch = ARCH_ARM64;
+        return info;
+    }
+
+    // 4. PE Windows (.exe / .dll) : commence par "MZ" (0x5A4D) + signature "PE\0\0" à e_lfanew
+    if (read_u16_le(buf) == 0x5A4D && size >= 0x40) {
+        uint32_t pe_off = read_u32_le(buf + 0x3C);
+        if (pe_off + 6 <= size && read_u32_le(buf + pe_off) == 0x00004550) {
+            info.format = FMT_PE;
+            uint16_t machine = read_u16_le(buf + pe_off + 4);
+            info.arch = map_coff_machine(machine, &info.is_64bit);
+            return info;
+        }
+    }
+
+    // 5. COFF brut (.obj Windows) : pas de Magic Number, on teste le champ Machine + NumberOfSections
+    uint16_t coff_machine = read_u16_le(buf);
+    uint16_t num_sections = read_u16_le(buf + 2);
+    ArchType coff_arch    = map_coff_machine(coff_machine, &info.is_64bit);
+    if (coff_arch != ARCH_UNKNOWN && num_sections > 0 && num_sections < 256) {
+        info.format = FMT_COFF;
+        info.arch   = coff_arch;
+        return info;
+    }
+
+    // 6. Formats rétro MOS 6502 (NES iNES "NES\x1A" ou Commodore 64 .prg)
+    if (magic_be == 0x4E45531A) { // "NES\x1A"
+        info.format        = FMT_RAW;
+        info.arch          = ARCH_6502;
+        info.is_big_endian = 0;
+        info.is_64bit      = 0;
+        return info;
+    }
+    
+    // 7. Intel HEX (.hex) : commence par ':' suivi d'un digit hexadécimal
+    if (*buf == ':' && size >= 11 && isxdigit(*(buf + 1))) {
+        info.format        = FMT_IHEX;
+        info.arch          = ARCH_AVR; // Par défaut Arduino AVR (surchargeable via CLI)
+        info.is_big_endian = 0;
+        info.is_64bit      = 0;
+        return info;
+    }
+    // Fallback binaire brut (ex: test_6502.bin généré par vasm -Fbin)
+    info.format        = FMT_RAW;
+    info.arch          = ARCH_6502; // Architecture par défaut pour un .bin plat (modifiable via CLI -arch)
+    info.is_big_endian = 0;
+    info.is_64bit      = 0;
+    return info;
+
+    return info;
+}
+/* =========================================================================
+ * 5. MAIN DE TEST
+ * ========================================================================= */
+
+
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////
+/// @brief LECTURE HEAD
+
+
+
+
+
+
+
+
+
+
+
+static uint8_t hex_byte(const char *p) {
+    uint8_t hi = (uint8_t)((*p >= 'a') ? (*p - 'a' + 10) : (*p >= 'A') ? (*p - 'A' + 10) : (*p - '0'));
+    uint8_t lo = (uint8_t)((*(p + 1) >= 'a') ? (*(p + 1) - 'a' + 10) : (*(p + 1) >= 'A') ? (*(p + 1) - 'A' + 10) : (*(p + 1) - '0'));
+    return (uint8_t)((hi << 4) | lo);
+}
+
+bool parse_ihex(const uint8_t *txt, size_t txt_size, uint8_t **out_bin, size_t *out_size) {
+    // 64 Ko couvrent largement la Flash d'un Arduino Uno (ATmega328P = 32 Ko)
+    size_t cap = 0x10000;
+    uint8_t *mem = calloc(1, cap);
+    if (!mem) return false;
+
+    uint32_t base_addr = 0;
+    size_t   max_addr  = 0;
+    size_t   pos       = 0;
+
+    while (pos < txt_size) {
+        // Avancer jusqu'au ':' de début de ligne
+        while (pos < txt_size && *(txt + pos) != ':') pos++;
+        if (pos + 11 > txt_size) break;
+        pos++; // Saute ':'
+
+        const char *line = (const char *)(txt + pos);
+        uint8_t  len  = hex_byte(line);
+        uint16_t addr = (uint16_t)((hex_byte(line + 2) << 8) | hex_byte(line + 4));
+        uint8_t  type = hex_byte(line + 6);
+
+        if (pos + 8 + (size_t)len * 2 + 2 > txt_size) break;
+
+        if (type == 0x00) {
+            // Enregistrement de données (Data)
+            uint32_t full_addr = base_addr + addr;
+            for (uint8_t i = 0; i < len; i++) {
+                if (full_addr + i < cap) {
+                    *(mem + full_addr + i) = hex_byte(line + 8 + (size_t)i * 2);
+                }
+            }
+            if (full_addr + len > max_addr) max_addr = full_addr + len;
+        } else if (type == 0x01) {
+            // Fin de fichier (EOF)
+            break;
+        } else if (type == 0x02) {
+            // Extended Segment Address (x16)
+            uint16_t seg = (uint16_t)((hex_byte(line + 8) << 8) | hex_byte(line + 10));
+            base_addr = (uint32_t)seg << 4;
+        } else if (type == 0x04) {
+            // Extended Linear Address (bits hauts 16..31, pour Arduino Mega 2560)
+            uint16_t hi = (uint16_t)((hex_byte(line + 8) << 8) | hex_byte(line + 10));
+            base_addr = (uint32_t)hi << 16;
+        }
+
+        pos += 8 + (size_t)len * 2 + 2;
+    }
+
+    *out_bin  = mem;
+    *out_size = max_addr;
+    return (max_addr > 0);
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////
+/// @brief LECTURE HEAD
+
+void Head_Init(const uint8_t *code, size_t max_len, uint64_t start_addr,
+               LECTURE_HEAD *head, const INSTRUCTION_DEF *lexicon) {
+    memset(head, 0, sizeof(LECTURE_HEAD));
+
+    head->to_read = max_len;
+    head->next    = code;
+    head->addr    = start_addr;
+    head->lexicon = lexicon;
+
+    if (lexicon == LEXICON_M68K) {
+       
+        head->ali.ptr_size = 4;
+        head->ali.sp_reg = REG_A7;
+        head->ali.reg_base = REG_D0;
+        head->big_endian   = true;
+        head->reading_mode = 2;
+        head->lex_size     = LEXICON_M68K_COUNT;
+    } else if (lexicon == LEXICON_X86_64) {
+     
+        head->ali.ptr_size = 8;
+        head->ali.sp_reg = REG_RSP;
+        head->ali.reg_base = REG_RAX;
+        head->big_endian   = false;
+        head->reading_mode = 1;
+        head->lex_size     = LEXICON_X86_64_COUNT;
+    } else if (lexicon == LEXICON_6502) {     
+        head->ali.ptr_size = 2;
+        head->ali.sp_reg   = REG_NONE;
+        head->ali.reg_base = REG_6502_X;
+        head->big_endian   = false;
+        head->reading_mode = 1;
+        head->lex_size     = LEXICON_6502_COUNT;
+    
+    }else if (lexicon == LEXICON_AVR) {
+        head->ali.ptr_size = 2;
+        head->ali.sp_reg   = REG_AVR_SP; // Ou REG_NONE si pile gérée à part
+        head->ali.reg_base = REG_AVR_R0; // r0..r31 recalés à 0 dans vm.regs[]
+        head->big_endian   = false;      // Little Endian (mots 16 bits)
+        head->reading_mode = 2;          // Lecture par mots de 16 bits
+        head->lex_size     = LEXICON_AVR_COUNT;
+    }
+    // Prêt pour Arduino AVR :
+    // else if (lexicon == LEXICON_AVR) { head->big_endian = false; head->reading_mode = 2; ... }
+}
+
+static uint64_t find_next_symbol_addr(const LECTURE_HEAD *head, uint64_t current_addr) {
+    uint64_t nearest = UINT64_MAX;
+    if (!head || !head->symbols) return nearest;
+
+    for (size_t i = 0; i < head->symbols->count; i++) {
+        const SYMBOL *s = head->symbols->data + i;
+        if (s->section_idx == head->section_id && s->address > current_addr && s->address < nearest) {
+            nearest = s->address;
+        }
+    }
+    return nearest;
+}
+
+void decode_next(LECTURE_HEAD *head, InstructionVec *vec) {
+    if (!head || head->to_read == 0) return;
+
+    const uint8_t *start_next = head->next;
+    size_t start_to_read      = head->to_read;
+    uint64_t start_addr       = head->addr;
+    uint8_t  rex        = 0;
+    uint32_t op_word    = 0;
+
+    // 1. Lecture de l'en-tête d'opcode selon le mode de l'architecture
+    if (head->reading_mode == 1) {
+        // Mode flux d'octets (x86 / x86_64)
+        uint8_t b = head_read8(head);
+        if (head->lexicon == LEXICON_X86_64)
+            if (b >= 0x40 && b <= 0x4F) {
+            rex = b;
+            if (head->to_read == 0) return;
+            b = head_read8(head);
+        }
+        op_word = b;
+        // Si préfixe 2 octets (0x0F), on lit le 2e octet d'opcode
+        if (b == 0x0F && head->to_read > 0) {
+            op_word = (0x0F00 | head_read8(head));
+        }
+    } else {
+        // Mode mots 16 bits (Motorola 68000, Arduino AVR)
+        if (head->to_read < 2) { head_read8(head); return; }
+        op_word = head_read16(head);
+    }
+
+    bool is_64bit = (rex & 0x08) != 0;
+
+    // 2. Recherche dans le lexique attaché à la tête de lecture
+    const INSTRUCTION_DEF *matched = NULL;
+    size_t matched_idx = DEF_UNKNOWN;
+
+    for (size_t i = 0; i < head->lex_size; i++) {
+        const INSTRUCTION_DEF *def = head->lexicon + i;
+        if ((op_word & def->mask) == def->pattern) {
+            // Vérification du sous-opcode ModR/M si exigé (x86 groupes 0x83, 0xC7, 0xFF)
+            if (def->modrm_ext >= 0) {
+                if (head->to_read == 0) continue;
+                uint8_t modrm_reg = (*head->next >> 3) & 0x07;
+                if (modrm_reg != (uint8_t)def->modrm_ext) continue;
+            }
+            matched = def;
+            matched_idx = i;
+            break;
+        }
+    }
+
+    INSTRUCTION ins = { .address = start_addr, .def_idx = (uint16_t)matched_idx };
+
+    // Fallback si inconnu dans le lexique
+    if (!matched) {
+        ins.opcode = OP_DB;
+        ins.ops[OP_DST] = (OPERAND){ .type = OPER_IMM, .val = op_word};
+        ins.size = (uint8_t)(head->addr - start_addr);
+        vec_push(vec, ins);
+        return;
+    }
+
+    ins.opcode = matched->opcode;
+
+    // 3. Décodage ModR/M préalable si x86 et qu'un opérande en a besoin
+    OPERAND modrm_reg_op = {0}, modrm_rm_op = {0};
+    if (head->reading_mode == 1) {
+        bool needs_modrm = false;
+        for (int k = 0; k < MAX_OPERANDS; k++) {
+            uint8_t enc = *(matched->op_encodings + k);
+            if (enc == ENC_MODRM_REG || enc == ENC_MODRM_RM) needs_modrm = true;
+        }
+        if (needs_modrm && head->to_read > 0) {
+            size_t used = decode_modrm(head->next, rex, is_64bit, &modrm_reg_op, &modrm_rm_op);
+            head->next    += used;
+            head->to_read -= used;
+            head->addr    += used;
+        }
+    }
+
+    // Largeur d'opérande (utile pour les immédiats #imm du 68000)
+    uint8_t width = 4;
+    if (strstr(matched->name, ".b")) width = 1;
+    else if (strstr(matched->name, ".w")) width = 2;
+
+    DECODE_CTX ctx = {
+        .head       = head,
+        .op_word    = op_word,
+        .start_addr = start_addr,
+        .rex        = rex,
+        .width      = width,
+        .modrm_reg  = modrm_reg_op,
+        .modrm_rm   = modrm_rm_op
+    };
+    
+    // 4. Interprétation des paramètres selon op_encodings
+    for (int k = 0; k < MAX_OPERANDS; k++) {
+        uint8_t enc = *(matched->op_encodings + k);
+        if (enc == ENC_NONE) break;
+        if (PARAM_DECODERS[enc]) {
+            PARAM_DECODERS[enc](&ctx, ins.ops + k);
+        }
+    }
+
+    // Vérifie si l'instruction décodée a franchi l'adresse d'un symbole connu (ex: début d'une fonction après des données)
+    uint64_t next_sym = find_next_symbol_addr(head,start_addr); // Retourne l'adresse du 1er symbole > start_addr (ou UINT64_MAX)
+    if (head->addr > next_sym && (next_sym - start_addr) >= 2) {
+        // On rembobine la tête et on émet un mot brut (OP_DB) de 2 octets pour ne pas désynchroniser le label suivant !
+        head->next    = start_next;
+        head->to_read = start_to_read;
+        head->addr    = start_addr;
+
+        uint16_t raw_word = head_read16(head);
+        ins = (INSTRUCTION){
+            .address = start_addr,
+            .def_idx = DEF_UNKNOWN,
+            .opcode  = OP_DB,
+            .size    = 2
+        };
+        ins.ops[OP_DST] = (OPERAND){ .type = OPER_IMM, .val = raw_word};
+    }
+
+    ins.size = (uint8_t)(head->addr - start_addr);
+
+    // Normalisation canonique : ops[0] = Destination, ops[1] = Source
+    if (head->lexicon == LEXICON_M68K && (ins.ops + 1)->type != OPER_NONE) {
+    OPERAND tmp = *(ins.ops + 0);
+    *(ins.ops + 0) = *(ins.ops + 1);
+    *(ins.ops + 1) = tmp;
+    }
+    vec_push(vec, ins);
+}
+
+/* =========================================================================
+ * VIRTUAL MACHINE DEBUGGER
+ * ========================================================================= */
+
+void print_hex_ascii_dump(const uint8_t *sec_bytes, size_t sec_size, const char *sec_name) {
+    if (!sec_bytes || sec_size == 0) return;
+
+    printf("\n; =============== DATA SECTION: %s (%zu octets) ===============\n", sec_name, sec_size);
+
+    for (size_t offset = 0; offset < sec_size; offset += 16) {
+        // 1. Adresse relative dans la section
+        printf("  0x%04zx:  ", offset);
+
+        // 2. Colonne Hexa (16 octets par ligne, avec un espace supplémentaire au milieu)
+        for (size_t b = 0; b < 16; b++) {
+            if (b == 8) printf(" ");
+            if (offset + b < sec_size) {
+                printf("%02X ", *(sec_bytes + offset + b));
+            } else {
+                printf("   ");
+            }
+        }
+
+        // 3. Colonne ASCII à droite
+        printf(" |");
+        for (size_t b = 0; b < 16 && (offset + b) < sec_size; b++) {
+            uint8_t ch = *(sec_bytes + offset + b);
+            printf("%c", (ch >= 32 && ch <= 126) ? (char)ch : '.');
+        }
+        printf("|\n");
+    }
+}
+
+static void dbg_print_regs(const VIRTUAL_MACHINE *vm, ARCH_LIFT_INFO arch) {
+    printf("  PC = 0x%04llx | Flags: Z=%llu N=%llu C=%llu V=%llu\n",
+           (unsigned long long)vm->pc,
+           (unsigned long long)vm_read(vm, var_reg(1, REG_FLAG_Z)),
+           (unsigned long long)vm_read(vm, var_reg(1, REG_FLAG_N)),
+           (unsigned long long)vm_read(vm, var_reg(1, REG_FLAG_C)),
+           (unsigned long long)vm_read(vm, var_reg(1, REG_FLAG_V)));
+
+    if (arch.reg_base == REG_D0) {
+        // Motorola 68000 (D0..D7, A0..A7)
+        for (int i = 0; i < 8; i++)
+            printf("  d%d = 0x%08llx%s", i, (unsigned long long)vm_read(vm, var_reg(4, REG_D0 + i)), (i == 3 || i == 7) ? "\n" : "");
+        for (int i = 0; i < 8; i++)
+            printf("  a%d = 0x%08llx%s", i, (unsigned long long)vm_read(vm, var_reg(4, REG_A0 + i)), (i == 3 || i == 7) ? "\n" : "");
+    } else if (arch.reg_base == REG_6502_X) {
+        // MOS 6502 (A, X, Y)
+        printf("  A = 0x%02llx  X = 0x%02llx  Y = 0x%02llx\n",
+               (unsigned long long)vm_read(vm, var_reg(1, REG_6502_A)),
+               (unsigned long long)vm_read(vm, var_reg(1, REG_6502_X)),
+               (unsigned long long)vm_read(vm, var_reg(1, REG_6502_Y)));
+    } else {
+        // x86_64 (RAX..R15)
+        for (int i = 0; i < 16; i++)
+            printf("  %-3s = 0x%016llx%s", REG_NAMES[REG_RAX + i],
+                   (unsigned long long)vm_read(vm, var_reg(8, REG_RAX + i)), (i % 4 == 3) ? "\n" : "");
+    }
+}
+
+static void dbg_dump_mem(const VIRTUAL_MACHINE *vm, uint64_t addr, size_t len) {
+    for (size_t off = 0; off < len && (addr + off) < vm->ram_size; off += 16) {
+        printf("  0x%04llx: ", (unsigned long long)(addr + off));
+        for (size_t j = 0; j < 16 && (addr + off + j) < vm->ram_size; j++)
+            printf("%02X ", vm->ram[addr + off + j]);
+        printf("\n");
+    }
+}
+
+void vm_debug(VIRTUAL_MACHINE *vm, LECTURE_HEAD base_head) {
+    
+    
+    InstructionVec ivec = {0};
+    Instructions ir = {0};
+    uint64_t bp = UINT64_MAX; // Point d'arrêt courant (UINT64_MAX = aucun)
+    bool running = false;     // true quand on tape 'c' (continue)
+
+    printf("\n=== SEPA DEBUGGER (s:step | r:regs | m <addr>:mem | b <addr>:break | c:cont | q:quit) ===\n");
+
+    while (vm->pc < vm->ram_size) {
+        // 1. Décoder l'instruction à vm->pc
+        LECTURE_HEAD step_head = base_head;
+        step_head.next    = vm->ram + vm->pc;
+        step_head.to_read = vm->ram_size - vm->pc;
+        step_head.addr    = vm->pc;
+
+        ivec.count = 0;
+        decode_next(&step_head, &ivec);
+        if (ivec.count == 0) break;
+
+        const INSTRUCTION *ins = &ivec.data[0];
+        if (ins->opcode == UOP_TRAP || ins->opcode == UOP_DB) {
+            printf("[DBG] Arret sur TRAP/DB a 0x%04llx\n", (unsigned long long)vm->pc);
+            break;
+        }
+
+        // Arrêt si on atteint le breakpoint
+        if (running && vm->pc == bp) {
+            printf("[DBG] Breakpoint atteint a 0x%04llx !\n", (unsigned long long)vm->pc);
+            running = false;
+        }
+
+        ir.count = 0;
+        lift_instruction(ins, step_head.lexicon, step_head.ali, &ir);
+
+        // 2. En mode pas à pas, afficher l'instruction et attendre une commande
+        if (!running) {
+            const char *mnem = (ins->def_idx != DEF_UNKNOWN) ? step_head.lexicon[ins->def_idx].name : "db";
+            printf("\n-> 0x%04llx: %-6s\n", (unsigned long long)vm->pc, mnem);
+            print_ir(&ir, step_head.ali);
+
+            while (1) {
+                printf("(sepa-dbg)> ");
+                fflush(stdout);
+
+                char line[64];
+                if (!fgets(line, sizeof(line), stdin)) { vm->pc = UINT64_MAX; break; }
+
+                if (line[0] == '\n' || line[0] == 's') {
+                    break; // Exécute 1 instruction
+                } else if (line[0] == 'c') {
+                    running = true;
+                    break; // Continue jusqu'au breakpoint ou la fin
+                } else if (line[0] == 'r') {
+                    dbg_print_regs(vm, step_head.ali);
+                } else if (line[0] == 'm') {
+                    uint64_t addr = 0;
+                    if (sscanf(line + 1, "%llx", &addr) == 1) dbg_dump_mem(vm, addr, 64);
+                    else printf("  Usage: m <adresse_hex> (ex: m 200)\n");
+                } else if (line[0] == 'b') {
+                    if (sscanf(line + 1, "%llx", &bp) == 1)
+                        printf("  Breakpoint pose a 0x%04llx\n", (unsigned long long)bp);
+                    else printf("  Usage: b <adresse_hex> (ex: b 10)\n");
+                } else if (line[0] == 'q') {
+                    vm->pc = UINT64_MAX;
+                    break;
+                }
+            }
+            if (vm->pc >= vm->ram_size) break;
+        }
+
+        // 3. Exécuter l'instruction courante
+        vm_exec_ir(vm, &ir, ins->size);
+    }
+
+    printf("\n=== FIN EXECUTION (PC = 0x%llx) ===\n", (unsigned long long)vm->pc);
+    dbg_print_regs(vm, base_head.ali);
+
+    vec_free(&ir);
+    vec_free(&ivec);
+}
+
+/* =========================================================================
+ * VIRTUAL MACHINE RUN
+ * ========================================================================= */
+
+void vm_run(VIRTUAL_MACHINE *vm, const INSTRUCTION_DEF *lexicon, size_t max_steps) {
+    InstructionVec ivec = {0};
+    Instructions ir = {0};
+
+    for (size_t step = 0; step < max_steps && vm->pc < vm->ram_size; step++) {
+        LECTURE_HEAD head;
+        Head_Init(vm->ram + vm->pc, vm->ram_size - vm->pc, vm->pc, &head, lexicon);
+        ivec.count = 0;
+        decode_next(&head, &ivec);
+        if (ivec.count == 0) break;
+
+        const INSTRUCTION *ins = &ivec.data[0];
+        if (ins->opcode == UOP_TRAP || ins->opcode == UOP_DB) {
+            vm->pc = UINT64_MAX;
+            break;
+        }
+
+        ir.count = 0;
+        lift_instruction(ins, lexicon, head.ali, &ir);
+        uint64_t real_pc = vm->pc;
+        vm_exec_ir(vm, &ir, ins->size);
+        printf("[VM] Clock : 0x%04llx -> 0x%04llx (%s)\n", 
+               (unsigned long long)step, 
+               (unsigned long long)real_pc, 
+               lexicon[ins->def_idx].name);
+    }
+
+    vec_free(&ir);
+    vec_free(&ivec);
+}
+
+void run_emulator(const LECTURE_HEAD head,uint8_t *buf, size_t total, bool debug)
+{
+    // --- TEST D'EXÉCUTION DANS LA VIRTUAL MACHINE ---
+    VIRTUAL_MACHINE vm = {
+        .ram        = calloc(1, 0x10000), // 64 Ko de RAM virtuelle
+        .ram_size   = 0x10000,
+        .pc         = 0x0000,
+        .big_endian = (head.lexicon == LEXICON_M68K)
+    };
+    memcpy(vm.ram, buf, total);
+
+    if (head.lexicon == LEXICON_X86_64) {
+        // Appel de boucle_somme(5) à l'adresse 0x000a avec adresse de retour sentinelle sur RSP
+        vm_write(&vm, var_reg(8, REG_RSP), 0x8000);
+        vm_write(&vm, (VARIABLE){ SPACE_RAM, 8, 0x8000 }, UINT64_MAX);
+        vm_write(&vm, var_reg(4, REG_ECX), 5);
+        vm.pc = 0x000a;
+
+        if(debug)
+            vm_debug(&vm, head);
+        else
+            vm_run(&vm, head.lexicon, 500);
+        printf("\n[VM x86_64] boucle_somme(5) -> EAX = %llu (attendu: 15)\n",
+               (unsigned long long)vm_read(&vm, var_reg(4, REG_EAX)));
+    }
+    else if (head.lexicon == LEXICON_6502) {
+        vm.ram[0x0018] = 0x00; // BRK juste après top $1234 pour stopper la VM proprement
+        vm.pc = 0x0000;
+
+        
+        vm_run(&vm, head.lexicon, 500);
+        printf("\n[VM 6502] Fin execution -> A = 0x%02llX, X = 0x%02llX | RAM[$0200..$0203] = %02X %02X %02X %02X | RAM[$20] = 0x%02X\n",
+               (unsigned long long)vm_read(&vm, var_reg(1, REG_6502_A)),
+               (unsigned long long)vm_read(&vm, var_reg(1, REG_6502_X)),
+               vm.ram[0x0200], vm.ram[0x0201], vm.ram[0x0202], vm.ram[0x0203],
+               vm.ram[0x0020]);
+    }else if (head.lexicon == LEXICON_M68K) {
+        // Initialiser la pile SP (A7) en haut de la RAM avec l'adresse de retour sentinelle
+        vm_write(&vm, var_reg(4, REG_A7), 0x8000);
+        vm_write(&vm, (VARIABLE){ SPACE_RAM, 4, 0x8000 }, 0xFFFFFFFF);
+        vm.pc = 0x0000;
+
+        
+        vm_run(&vm, head.lexicon, 10000);
+        printf("\n[VM 68000] Fin execution -> D0 = 0x%08llX, D1 = 0x%08llX, D2 = 0x%08llX, A0 = 0x%08llX\n",
+               (unsigned long long)vm_read(&vm, var_reg(4, REG_D0)),
+               (unsigned long long)vm_read(&vm, var_reg(4, REG_D1)),
+               (unsigned long long)vm_read(&vm, var_reg(4, REG_D2)),
+               (unsigned long long)vm_read(&vm, var_reg(4, REG_A0)));
+    }else if (head.lexicon == LEXICON_AVR) {
+        vm.pc = 0x0000;
+        vm_run(&vm, head.lexicon, 25); // Fait tourner 2 clignotements complets !
+        uint8_t portb = vm.ram[0x25];
+        printf("\n[VM AVR] DDRB = 0x%02X | PORTB = 0x%02X -> LED Broche 13 : %s\n",
+               vm.ram[0x24], portb, (portb & 0x20) ? "[ALLUMEE]" : "[ETEINTE]");
+    }
+
+    free(vm.ram);
+}
+
+const char *fmt_name(FileFormat f) {
+    switch (f) {
+        case FMT_ELF:        return "ELF (.o / ELF binary)";
+        case FMT_PE:         return "PE (.exe / .dll)";
+        case FMT_COFF:       return "COFF (.obj)";
+        case FMT_AMIGA_HUNK: return "Amiga Hunk (68000)";
+        case FMT_MACHO:      return "Mach-O (macOS)";
+        case FMT_IHEX:        return "I-HEX (AVR)";
+        default:             return "Inconnu";
+    }
+}
+
+const char *arch_name(ArchType a) {
+    switch (a) {
+        case ARCH_X86:    return "x86 (32-bit)";
+        case ARCH_X86_64: return "x86_64 (64-bit)";
+        case ARCH_M68K:   return "Motorola 68000";
+        case ARCH_ARM64:  return "ARM64 (AArch64)";
+        case ARCH_6502:   return "MOS 6502";
+        case ARCH_AVR:    return "AVR";
+        default:          return "Inconnue";
+    }
+}
+
+int main(void) {
+    
+    FILE *f = fopen("blink_arduino.hex", "rb");
+    if (!f) return 1;
+
+    fseek(f, 0, SEEK_END);
+    size_t fsize = ftell(f);
+    rewind(f);
+
+    uint8_t *buf = malloc(fsize);
+    fread(buf, 1, fsize, f);
+    fclose(f);
+
+    size_t total = 0;
+    const uint8_t *code = find_text_section(buf, &total);
+
+    uint8_t sample_code[] = {
+    0x55,
+    0x48, 0x89, 0xE5,
+    0x89, 0x7D, 0xFC,
+    0x89, 0x75, 0xF8,
+    0x8B, 0x55, 0xFC,
+    0x8B, 0x45, 0xF8,
+    0x01, 0xD0,
+    0x5D,
+    0xC3
+    };
+
+    // 0. Détection du code
+    BinaryInfo info = detect_binary(buf, fsize);
+    printf("[*] Format : %s | CPU : %s | %s\n",
+       fmt_name(info.format), arch_name(info.arch),
+       info.is_big_endian ? "Big Endian" : "Little Endian");
+
+    // 1. Sélection du lexique selon l'architecture détectée au début
+    const INSTRUCTION_DEF *lex = (info.arch == ARCH_M68K) ? LEXICON_M68K : LEXICON_X86_64;
+    if(info.arch == ARCH_6502)lex = LEXICON_6502;
+    
+    uint8_t *ihex_bin = NULL;
+    size_t   ihex_size = 0;
+    if (info.format == FMT_IHEX && parse_ihex(buf, fsize, &ihex_bin, &ihex_size)) {
+        // On remplace le buffer texte ASCII par le binaire décodé !
+        free(buf);
+        buf   = ihex_bin;
+        fsize = ihex_size;
+    }
+    if(info.arch == ARCH_AVR)lex = LEXICON_AVR;
+
+    // 2. Création des vecteurs
+    InstructionVec vec = {0};
+    SectionVec sections = {0};
+    SymbolVec symbols = {0};
+    RelocVec table_de_rellocation = {0};
+    
+    // 3. Détections des sections et des symboles
+    parse_sections(buf, fsize, &sections,&symbols,&table_de_rellocation);
+    parse_symbols(buf, &symbols);
+   
+
+    for(int i=0;i<symbols.count;i++)
+    {
+       printf("0x%04llx: %s\n",symbols.data[i].address,symbols.data[i].symbol_name);
+    }
+        
+    for (uint16_t i = 0; i < sections.count; i++)
+    {
+        printf("%zu : %s\n", sections.data[i].position, sections.data[i].section_name);
+        if (!strncmp(sections.data[i].section_name, ".text", 5))
+        {
+            sections.data[i].depart = vec.count;
+            code = buf + sections.data[i].position;
+            total = sections.data[i].size;
+
+            LECTURE_HEAD head;
+            Head_Init(code, total, 0, &head, lex);
+            head.section_id = i;
+            head.symbols = &symbols;
+            
+            
+            while (head.to_read > 0) {
+                decode_next(&head, &vec);
+            }
+            // Affichage immédiat de cette section avec ses fonctions et labels
+            print_section_disasm(&head,code, &sections.data[i], (uint16_t)i,&table_de_rellocation, &vec, &symbols, lex);
+            run_emulator(head,buf + sections.data[i].position,sections.data[i].size,false);
+           
+        
+        
+        }else if (sections.data[i].size > 0 && sections.data[i].position > 0) {
+        // Dump Hexa + ASCII pour .data, .rdata, .idata...
+        print_hex_ascii_dump(buf + sections.data[i].position,
+                             sections.data[i].size,
+                             sections.data[i].section_name);
+    }
+    }
+    //print_ir_vector(code, &vec);
+
+    free(buf);
+    free(vec.data);
+    vec_free(&table_de_rellocation);
+    vec_free(&symbols);
+    vec_free(&sections);
+    vec_free(&vec);
+     
+    // Passe 1 : Remplissage du vecteur d'instructions numériques
+   
+/*    total = sizeof(sample_code);
+    while (offset < total) {
+        offset += disasm_one(sample_code + offset, total - offset, offset, &vec);
+    }
+
+    // Passe 2 : Boucle d'affichage
+    print_ir_vector(sample_code, &vec);*/
+
+    
+    return 0;
+}
