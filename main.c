@@ -142,6 +142,8 @@ typedef enum {
     // --- Contrôle de flux ---
     UOP_JMP,     // pc = in0; return;
     UOP_CBRANCH, // if (in0 != 0) { pc = in1; return; }
+    UOP_SCARRY,  // out = overflow signé de (in0 + in1) -> Flag V
+    UOP_SBORROW, // out = overflow signé de (in0 - in1) -> Flag V
 
     // =========================================================================
     // 2. OPCODES COMPOSITES DE LEXIQUE (Dépliés par le Lifter en UOP atomiques)
@@ -219,10 +221,45 @@ static inline void emit_op(Instructions *ir, uint8_t op, VARIABLE out, VARIABLE 
     vec_push(ir, ((OPERATION){ .op = op, .out = out, .in0 = in0, .in1 = in1 }));
 }
 
+// Helper pour obtenir le bit de signe selon la taille en octets (1, 2, 4 ou 8)
+static inline uint64_t sign_bit(uint8_t size) {
+    return 1ULL << ((size * 8) - 1);
+}
+
+// Helper pour masquer la valeur à la bonne taille (8, 16, 32 ou 64 bits)
+static inline uint64_t mask_val(uint64_t val, uint8_t size) {
+    if (size >= 8) return val;
+    return val & ((1ULL << (size * 8)) - 1);
+}
+
+// SCARRY(a, b) : Overflow signé pour a + b (équivalent INT_SCARRY de Ghidra)
+static inline uint8_t eval_scarry(uint64_t a, uint64_t b, uint8_t size) {
+    uint64_t sbit = sign_bit(size);
+    uint64_t res  = a + b;
+    // Overflow si a et b ont le même signe, et que res a un signe opposé
+    return (((a ^ res) & (b ^ res)) & sbit) != 0 ? 1 : 0;
+}
+
+// SBORROW(a, b) : Overflow signé pour a - b (équivalent INT_SBORROW de Ghidra)
+static inline uint8_t eval_sborrow(uint64_t a, uint64_t b, uint8_t size) {
+    uint64_t sbit = sign_bit(size);
+    uint64_t res  = a - b;
+    // Overflow si a et b ont des signes opposés, et que res a un signe opposé à a
+    return (((a ^ b) & (a ^ res)) & sbit) != 0 ? 1 : 0;
+}
+
 // =========================================================================
 // PROCESSEUR
 // =========================================================================
 
+//Architecture processeur
+typedef struct {
+    uint8_t  ptr_size; // 4 (68000), 8 (x86_64), 2 (6502)
+    uint16_t sp_reg;   // REG_A7 (68000), REG_RSP (x86_64)
+    uint16_t reg_base; // REG_D0 (68000), REG_RAX (x86_64), REG_6502_X (6502)
+} ARCH_LIFT_INFO;
+
+//Virtual core
 typedef struct {
     uint8_t  regs[40 * 8];     // Tous les registres + flags du CPU (D0..D7, A0..A7, SR ou A, X, Y, P)
     uint8_t  temps[256];    // Registres temporaires d'une instruction
@@ -336,6 +373,8 @@ void vm_exec_ir(VIRTUAL_MACHINE *vm, const Instructions *ir, uint8_t ins_size) {
             case UOP_EQ:    vm_write(vm, op->out, a == b ? 1 : 0); break;
             case UOP_LT:    vm_write(vm, op->out, a < b  ? 1 : 0); break;
             case UOP_SLT:   vm_write(vm, op->out, sa < sb ? 1 : 0); break;
+            case UOP_SCARRY:  vm_write(vm, op->out, eval_scarry(a, b, op->in0.size)); break;
+            case UOP_SBORROW: vm_write(vm, op->out, eval_sborrow(a, b, op->in0.size)); break;
 
             case UOP_JMP:     vm->pc = a; return;
             case UOP_CBRANCH: if (a != 0) { vm->pc = b; return; } break;
@@ -400,13 +439,6 @@ void emu_step_uops(VIRTUAL_MACHINE *vm, const OPERATION *uops, size_t count) {
  * 1. ENUMS NUMÉRIQUES & STRUCTURES IR
  * ========================================================================= */
 
-//Architecture processeur
-typedef struct {
-    uint8_t  ptr_size; // 4 (68000), 8 (x86_64), 2 (6502)
-    uint16_t sp_reg;   // REG_A7 (68000), REG_RSP (x86_64)
-    uint16_t reg_base; // REG_D0 (68000), REG_RAX (x86_64), REG_6502_X (6502)
-} ARCH_LIFT_INFO;
-
 typedef enum {
     FMT_UNKNOWN = 0,
     FMT_ELF,          // .o, .so ou exécutable Linux/BSD
@@ -433,8 +465,6 @@ typedef enum {
     OP_MOV, OP_LEA, OP_ADD, OP_SUB, OP_AND, OP_OR, OP_XOR, OP_CMP, OP_TEST,
     OP_CALL, OP_JMP, OP_JE, OP_JNE, OP_JG, OP_JLE, OP_JL, OP_JGE, OP_MOVSX, OP_MUL, OP_DIV,OP_SHL,OP_SAR, OP_TRAP
 } OpcodeID;
-
-
 
 typedef enum {
     OPER_NONE = 0,
@@ -1708,6 +1738,7 @@ void lift_instruction(const INSTRUCTION *ins, const INSTRUCTION_DEF *lexicon,
 
     VARIABLE flag_z = var_reg(1, REG_FLAG_Z);
     VARIABLE flag_n = var_reg(1, REG_FLAG_N);
+    VARIABLE flag_v = var_reg(1, REG_FLAG_V);
     VARIABLE sp     = var_reg(arch.ptr_size, arch.sp_reg);
     VARIABLE res    = none;
 
@@ -1751,6 +1782,17 @@ void lift_instruction(const INSTRUCTION *ins, const INSTRUCTION_DEF *lexicon,
             VARIABLE a = (src2.size > 0) ? src1 : dst;
             VARIABLE b = (src2.size > 0) ? src2 : (src1.size > 0 ? src1 : var_const(width, 1));
             res = (dst_ea.size > 0) ? var_temp(width, tmp_cnt++) : dst;
+
+            // Calcul du flag V AVANT que 'res' n'écrase 'a' !
+            if (def->flags & FL_V) {
+                if (ins->opcode == UOP_ADD)
+                    emit_op(ir, UOP_SCARRY,  flag_v, a, b);
+                else if (ins->opcode == UOP_SUB)
+                    emit_op(ir, UOP_SBORROW, flag_v, a, b);
+                else if (ins->opcode == UOP_AND || ins->opcode == UOP_OR || ins->opcode == UOP_XOR)
+                    emit_op(ir, UOP_COPY,    flag_v, var_const(1, 0), none);
+            }
+
             emit_op(ir, ins->opcode, res, a, b);
             if (dst_ea.size > 0) emit_op(ir, UOP_STORE, none, dst_ea, res);
             break;
@@ -1760,10 +1802,18 @@ void lift_instruction(const INSTRUCTION *ins, const INSTRUCTION_DEF *lexicon,
         case UOP_TEST: {
             VARIABLE b = (ins->opcode == UOP_TEST && src1.size == 0) ? var_const(width, 0) : src1;
             uint8_t op = (ins->opcode == UOP_TEST && src1.size > 0) ? UOP_AND : UOP_SUB;
+
+            if (def->flags & FL_V) {
+                if (op == UOP_SUB) emit_op(ir, UOP_SBORROW, flag_v, dst, b);
+                else               emit_op(ir, UOP_COPY,    flag_v, var_const(1, 0), none);
+            }
+
             res = var_temp(width, tmp_cnt++);
             emit_op(ir, op, res, dst, b);
             break;
         }
+
+      
 
         case UOP_PUSH:
             emit_op(ir, UOP_SUB,   sp,   sp, var_const(arch.ptr_size, arch.ptr_size));
@@ -1790,28 +1840,34 @@ void lift_instruction(const INSTRUCTION *ins, const INSTRUCTION_DEF *lexicon,
             break;
         }
 
-        case UOP_JL:
-            emit_op(ir, UOP_CBRANCH, none, flag_n, dst);
+        case UOP_JL: {
+            VARIABLE n_xor_v = var_temp(1, tmp_cnt++);
+            emit_op(ir, UOP_XOR, n_xor_v, flag_n, flag_v);
+            emit_op(ir, UOP_CBRANCH, none, n_xor_v, dst);
             break;
+        }
 
         case UOP_JGE: {
-            VARIABLE not_n = var_temp(1, tmp_cnt++);
-            emit_op(ir, UOP_XOR, not_n, flag_n, var_const(1, 1));
-            emit_op(ir, UOP_CBRANCH, none, not_n, dst);
+            VARIABLE n_xor_v = var_temp(1, tmp_cnt++), ok = var_temp(1, tmp_cnt++);
+            emit_op(ir, UOP_XOR, n_xor_v, flag_n, flag_v);
+            emit_op(ir, UOP_XOR, ok, n_xor_v, var_const(1, 1));
+            emit_op(ir, UOP_CBRANCH, none, ok, dst);
             break;
         }
 
         case UOP_JG: {
-            VARIABLE z_or_n = var_temp(1, tmp_cnt++), ok = var_temp(1, tmp_cnt++);
-            emit_op(ir, UOP_OR,  z_or_n, flag_z, flag_n);
-            emit_op(ir, UOP_XOR, ok,     z_or_n, var_const(1, 1));
+            VARIABLE n_xor_v = var_temp(1, tmp_cnt++), z_or_nv = var_temp(1, tmp_cnt++), ok = var_temp(1, tmp_cnt++);
+            emit_op(ir, UOP_XOR, n_xor_v, flag_n, flag_v);
+            emit_op(ir, UOP_OR,  z_or_nv, flag_z, n_xor_v);
+            emit_op(ir, UOP_XOR, ok,      z_or_nv, var_const(1, 1));
             emit_op(ir, UOP_CBRANCH, none, ok, dst);
             break;
         }
 
         case UOP_JLE: {
-            VARIABLE ok = var_temp(1, tmp_cnt++);
-            emit_op(ir, UOP_OR, ok, flag_z, flag_n);
+            VARIABLE n_xor_v = var_temp(1, tmp_cnt++), ok = var_temp(1, tmp_cnt++);
+            emit_op(ir, UOP_XOR, n_xor_v, flag_n, flag_v);
+            emit_op(ir, UOP_OR,  ok, flag_z, n_xor_v);
             emit_op(ir, UOP_CBRANCH, none, ok, dst);
             break;
         }
@@ -2250,6 +2306,10 @@ const uint8_t *find_text_section(const uint8_t *buf, size_t *out_size) {
     return NULL;
 }
 
+static inline uint16_t read_u16_be(const uint8_t *p) {
+    return (uint16_t)((*p << 8) | *(p + 1));
+}
+
 static inline uint16_t read_u16_le(const uint8_t *p) {
     return (uint16_t)(*p | (*(p + 1) << 8));
 }
@@ -2269,6 +2329,111 @@ static ArchType map_coff_machine(uint16_t machine, uint8_t *is_64) {
         case 0xAA64: *is_64 = 1; return ARCH_ARM64;
         default:     return ARCH_UNKNOWN;
     }
+}
+
+BinaryInfo detect_binaryV2(const uint8_t *buf, size_t size) {
+    BinaryInfo info = {0};
+    if (!buf || size < 20) return info;
+    printf("[DEBUG] size=%zu | first 8 bytes: %02X %02X %02X %02X %02X %02X %02X %02X\n",
+       size, buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7]);
+
+    uint32_t magic_be = read_u32_be(buf);
+    uint32_t magic_le = read_u32_le(buf);
+
+    // 1. ELF : 0x7F 'E' 'L' 'F'
+    if (magic_be == 0x7F454C46) {
+        info.format        = FMT_ELF;
+        info.is_64bit      = (buf[4] == 2);
+        info.is_big_endian = (buf[5] == 2);
+
+        uint16_t e_machine = info.is_big_endian
+                           ? read_u16_be(buf + 18)
+                           : read_u16_le(buf + 18);
+
+        switch (e_machine) {
+            case 0x3E: info.arch = ARCH_X86_64; break;
+            case 0x03: info.arch = ARCH_X86;    break;
+            case 0x04: info.arch = ARCH_M68K;   break;
+            case 0xB7: info.arch = ARCH_ARM64;  break;
+            default:   info.arch = ARCH_UNKNOWN; break;
+        }
+        return info;
+    }
+
+    // 2. Amiga Hunk : HUNK_HEADER (0x03F3) ou HUNK_UNIT (0x03E7)
+    if (magic_be == 0x000003F3 || magic_be == 0x000003E7) {
+        info.format        = FMT_AMIGA_HUNK;
+        info.arch          = ARCH_M68K;
+        info.is_big_endian = 1;
+        info.is_64bit      = 0;
+        return info;
+    }
+
+    // 3. Mach-O (Little Endian)
+    if (magic_le == 0xFEEDFACE || magic_le == 0xFEEDFACF) {
+        info.format   = FMT_MACHO;
+        info.is_64bit = (magic_le == 0xFEEDFACF);
+        uint32_t cputype = read_u32_le(buf + 4);
+        if (cputype == 0x01000007)      info.arch = ARCH_X86_64;
+        else if (cputype == 0x0100000C) info.arch = ARCH_ARM64;
+        return info;
+    }
+
+    // 3b. Mach-O Universal (Fat Binary) - toujours en Big Endian
+    // Note : nfat_arch < 20 permet d'éviter la collision avec Java .class (0xCAFEBABE + version >= 45)
+    if (magic_be == 0xCAFEBABE && read_u32_be(buf + 4) < 20 && size >= 28) {
+        info.format = FMT_MACHO;
+        uint32_t cputype = read_u32_be(buf + 8); // cputype de la 1ère slice
+        if (cputype == 0x01000007)      { info.arch = ARCH_X86_64; info.is_64bit = 1; }
+        else if (cputype == 0x0100000C) { info.arch = ARCH_ARM64;  info.is_64bit = 1; }
+        return info;
+    }
+
+    // 4. PE Windows (.exe / .dll)
+    if (read_u16_le(buf) == 0x5A4D && size >= 0x40) {
+        uint32_t pe_off = read_u32_le(buf + 0x3C);
+        if (pe_off <= size - 6 && read_u32_le(buf + pe_off) == 0x00004550) {
+            info.format = FMT_PE;
+            uint16_t machine = read_u16_le(buf + pe_off + 4);
+            info.arch = map_coff_machine(machine, &info.is_64bit);
+            return info;
+        }
+    }
+
+    // 5. Formats rétro MOS 6502 (NES iNES "NES\x1A")
+    if (magic_be == 0x4E45531A) {
+        info.format = FMT_RAW;
+        info.arch   = ARCH_6502;
+        return info;
+    }
+
+    // 6. Intel HEX (.hex)
+    if (buf[0] == ':' && isxdigit(buf[1])) {
+        info.format = FMT_IHEX;
+        info.arch   = ARCH_AVR;
+        return info;
+    }
+
+    // 7. COFF brut (.obj Windows / MinGW)
+    uint16_t coff_machine = read_u16_le(buf);
+    uint16_t num_sections = read_u16_le(buf + 2);
+    uint32_t sym_ptr      = read_u32_le(buf + 8);
+    uint16_t opt_hdr_size = read_u16_le(buf + 16);
+    ArchType coff_arch    = map_coff_machine(coff_machine, &info.is_64bit);
+
+    if (coff_arch != ARCH_UNKNOWN &&
+        num_sections > 0 && num_sections < 256 &&
+        opt_hdr_size <= 256 &&
+        sym_ptr < size) {
+        info.format = FMT_COFF;
+        info.arch   = coff_arch;
+        return info;
+    }
+
+    // 8. Fallback binaire brut (ex: 6502 plat ou C64 .prg)
+    info.format = FMT_RAW;
+    info.arch   = ARCH_6502;
+    return info;
 }
 
 BinaryInfo detect_binary(const uint8_t *buf, size_t size) {
@@ -2915,7 +3080,7 @@ const char *arch_name(ArchType a) {
 
 int main(void) {
     
-    FILE *f = fopen("blink_arduino.hex", "rb");
+    FILE *f = fopen("test_opcodes.obj", "rb");
     if (!f) return 1;
 
     fseek(f, 0, SEEK_END);
@@ -2942,7 +3107,7 @@ int main(void) {
     };
 
     // 0. Détection du code
-    BinaryInfo info = detect_binary(buf, fsize);
+    BinaryInfo info = detect_binaryV2(buf, fsize);
     printf("[*] Format : %s | CPU : %s | %s\n",
        fmt_name(info.format), arch_name(info.arch),
        info.is_big_endian ? "Big Endian" : "Little Endian");
