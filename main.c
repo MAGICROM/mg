@@ -797,20 +797,20 @@ const INSTRUCTION_DEF LEXICON_X86_64[] = {
     { 0xFF,   0x03,   -1, UOP_ADD,  0, FL_ZNCV, { ENC_MODRM_REG,  ENC_MODRM_RM },  "add",    "Add r/m to register" },
     { 0xFF,   0x29,   -1, UOP_SUB,  0, FL_ZNCV, { ENC_MODRM_RM,   ENC_MODRM_REG }, "sub",    "Subtract register from r/m" },
     { 0xFF,   0x2B,   -1, UOP_SUB,  0, FL_ZNCV, { ENC_MODRM_REG,  ENC_MODRM_RM },  "sub",    "Subtract r/m from register" },
-    { 0xFF,   0x21,   -1, UOP_AND,  0, FL_ZN,   { ENC_MODRM_RM,   ENC_MODRM_REG }, "and",    "Logical AND" },
-    { 0xFF,   0x09,   -1, UOP_OR,   0, FL_ZN,   { ENC_MODRM_RM,   ENC_MODRM_REG }, "or",     "Logical inclusive OR" },
-    { 0xFF,   0x31,   -1, UOP_XOR,  0, FL_ZN,   { ENC_MODRM_RM,   ENC_MODRM_REG }, "xor",    "Logical exclusive OR" },
+    { 0xFF,   0x21,   -1, UOP_AND,  0, FL_ZNCV, { ENC_MODRM_RM,   ENC_MODRM_REG }, "and",    "Logical AND" },
+    { 0xFF,   0x09,   -1, UOP_OR,   0, FL_ZNCV, { ENC_MODRM_RM,   ENC_MODRM_REG }, "or",     "Logical inclusive OR" },
+    { 0xFF,   0x31,   -1, UOP_XOR,  0, FL_ZNCV, { ENC_MODRM_RM,   ENC_MODRM_REG }, "xor",    "Logical exclusive OR" },
     { 0xFF,   0x39,   -1, UOP_CMP,  0, FL_ZNCV, { ENC_MODRM_RM,   ENC_MODRM_REG }, "cmp",    "Compare register with r/m" },
     { 0xFF,   0x3B,   -1, UOP_CMP,  0, FL_ZNCV, { ENC_MODRM_REG,  ENC_MODRM_RM },  "cmp",    "Compare r/m with register" },
-    { 0xFF,   0x85,   -1, UOP_TEST, 0, FL_ZN,   { ENC_MODRM_RM,   ENC_MODRM_REG }, "test",   "Logical compare (sets flags)" },
+    { 0xFF,   0x85,   -1, UOP_TEST, 0, FL_ZNCV, { ENC_MODRM_RM,   ENC_MODRM_REG }, "test",   "Logical compare (sets flags)" },
     { 0xFFFF, 0x0FAF, -1, UOP_MUL,  0, FL_ZN,   { ENC_MODRM_REG,  ENC_MODRM_RM },  "imul",   "Signed multiply" },
 
     // --- Groupe 1 (0x83 /0..7 : Opérations avec immédiat 8 bits signé) ---
+    { 0xFF,   0x83,    1, UOP_OR,   0, FL_ZNCV, { ENC_MODRM_RM,   ENC_IMM8 },      "or",     "Logical OR sign-extended imm8" },
+    { 0xFF,   0x83,    4, UOP_AND,  0, FL_ZNCV, { ENC_MODRM_RM,   ENC_IMM8 },      "and",    "Logical AND sign-extended imm8" },
+    { 0xFF,   0x83,    6, UOP_XOR,  0, FL_ZNCV, { ENC_MODRM_RM,   ENC_IMM8 },      "xor",    "Logical XOR sign-extended imm8" },
     { 0xFF,   0x83,    0, UOP_ADD,  0, FL_ZNCV, { ENC_MODRM_RM,   ENC_IMM8 },      "add",    "Add sign-extended imm8 to r/m" },
-    { 0xFF,   0x83,    1, UOP_OR,   0, FL_ZN,   { ENC_MODRM_RM,   ENC_IMM8 },      "or",     "Logical OR sign-extended imm8" },
-    { 0xFF,   0x83,    4, UOP_AND,  0, FL_ZN,   { ENC_MODRM_RM,   ENC_IMM8 },      "and",    "Logical AND sign-extended imm8" },
     { 0xFF,   0x83,    5, UOP_SUB,  0, FL_ZNCV, { ENC_MODRM_RM,   ENC_IMM8 },      "sub",    "Subtract sign-extended imm8 from r/m" },
-    { 0xFF,   0x83,    6, UOP_XOR,  0, FL_ZN,   { ENC_MODRM_RM,   ENC_IMM8 },      "xor",    "Logical XOR sign-extended imm8" },
     { 0xFF,   0x83,    7, UOP_CMP,  0, FL_ZNCV, { ENC_MODRM_RM,   ENC_IMM8 },      "cmp",    "Compare sign-extended imm8 with r/m" },
 
     // --- Groupe 5 (0xFF /0..6 : INC, DEC, CALL indirect, JMP indirect, PUSH indirect) ---
@@ -1675,7 +1675,7 @@ static const char *UOP_NAMES[] = {
     [UOP_SDIV]  = "SDIV",  [UOP_REM]     = "REM",   [UOP_SREM] = "SREM",  [UOP_AND]   = "AND",
     [UOP_OR]    = "OR",    [UOP_XOR]     = "XOR",   [UOP_SHL]  = "SHL",   [UOP_SHR]   = "SHR",
     [UOP_SAR]   = "SAR",   [UOP_EQ]      = "EQ",    [UOP_LT]   = "LT",    [UOP_SLT]   = "SLT",
-    [UOP_JMP]   = "JMP",   [UOP_CBRANCH] = "CBRANCH"
+    [UOP_JMP]   = "JMP",   [UOP_SCARRY] = "SCARRY", [UOP_SBORROW]   = "SBORROW",    
 };
 
 void print_ir(const Instructions *ir, ARCH_LIFT_INFO arch) {
