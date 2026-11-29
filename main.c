@@ -1,3 +1,5 @@
+#include <stdatomic.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -7,6 +9,16 @@
 #include <ctype.h>
 
 /* =========================================================================
+ * A. VECTEUR
+ * ========================================================================= */
+
+
+
+
+
+
+
+ /* =========================================================================
  * A. VECTEUR
  * ========================================================================= */
 
@@ -145,6 +157,12 @@ typedef enum {
     UOP_SCARRY,  // out = overflow signé de (in0 + in1) -> Flag V
     UOP_SBORROW, // out = overflow signé de (in0 - in1) -> Flag V
 
+    // --- reconstruit les comparaisons directes ---
+    UOP_NEQ,     // out = (in0 != in1)
+    UOP_SLTE,    // out = ((int64_t)in0 <= (int64_t)in1)
+    UOP_SGT,     // out = ((int64_t)in0 > (int64_t)in1)
+    UOP_SGE,     // out = ((int64_t)in0 >= (int64_t)in1)
+
     // =========================================================================
     // 2. OPCODES COMPOSITES DE LEXIQUE (Dépliés par le Lifter en UOP atomiques)
     // =========================================================================
@@ -249,6 +267,108 @@ static inline uint8_t eval_sborrow(uint64_t a, uint64_t b, uint8_t size) {
 }
 
 // =========================================================================
+// IRQ
+// =========================================================================
+#define VM_USE_IRQ_AND_TIME
+#ifdef VM_USE_IRQ_AND_TIME
+#define NO_IRQ_ACTIVE 64 // Priorité la plus basse possible (exécution normale du code principal)
+
+typedef struct {
+    atomic_uint_fast64_t pending_mask; // Chaque bit actif représente une IRQ en attente
+    uint64_t vector_table[64];         // Table de correspondance : ligne IRQ -> adresse vecteur
+} IRQ_CONTROLLER;
+
+void vm_raise_irq(IRQ_CONTROLLER *ctrl, uint8_t irq_line) {
+    if (irq_line >= 64) return;
+    uint64_t bit = (1ULL << irq_line);
+    
+    // Lève le bit atomiquement (1 seule instruction CPU : LOCK BTS ou LOCK OR sur x86)
+    atomic_fetch_or_explicit(&ctrl->pending_mask, bit, memory_order_release);
+}
+
+bool vm_take_highest_priority_irq(IRQ_CONTROLLER *ctrl, uint64_t *out_vector) {
+    uint64_t mask = atomic_load_explicit(&ctrl->pending_mask, memory_order_acquire);
+
+    while (mask != 0) {
+        // Trouve l'index du bit à 1 le plus bas (0 = plus haute priorité) en O(1)
+        int highest_irq = __builtin_ctzll(mask);
+        uint64_t bit = (1ULL << highest_irq);
+
+        // Acquitter atomiquement uniquement ce bit précis
+        if (atomic_compare_exchange_weak_explicit(
+                &ctrl->pending_mask, &mask, mask & ~bit,
+                memory_order_acquire, memory_order_relaxed)) {
+            
+            *out_vector = ctrl->vector_table[highest_irq];
+            return true;
+        }
+        // Si un autre thread a ajouté une IRQ plus prioritaire entre-temps, 'mask' est mis à jour et on reboucle
+    }
+    return false;
+}
+
+typedef struct {
+    atomic_uint_fast64_t pending_mask;
+    uint64_t vector_table[64];  // <-- Taille [64] explicite
+    uint8_t  current_prio;
+    uint8_t  prio_stack[64];    // <-- Taille [64] explicite (max 64 niveaux d'imbrication)
+    uint8_t  stack_depth;
+} NVIC_CONTROLLER;
+
+bool vm_try_enter_nested_irq(NVIC_CONTROLLER *ctrl, uint64_t *out_vector) {
+    uint64_t mask = atomic_load_explicit(&ctrl->pending_mask, memory_order_acquire);
+
+    while (mask != 0) {
+        int highest_irq = __builtin_ctzll(mask);
+
+        // RÈGLE D'IMBRICATION : Si l'IRQ en attente n'est pas STRICTEMENT plus prioritaire
+        // que celle en cours (index plus petit), elle reste en attente !
+        if (highest_irq >= ctrl->current_prio) {
+            return false;
+        }
+
+        uint64_t bit = (1ULL << highest_irq);
+        if (atomic_compare_exchange_weak_explicit(
+                &ctrl->pending_mask, &mask, mask & ~bit,
+                memory_order_acquire, memory_order_relaxed)) {
+            
+            // Sauvegarder l'ancienne priorité et passer au nouveau niveau
+            ctrl->prio_stack[ctrl->stack_depth++] = ctrl->current_prio;
+            ctrl->current_prio = (uint8_t)highest_irq;
+
+            *out_vector = ctrl->vector_table[highest_irq];
+            return true;
+        }
+    }
+    return false;
+}
+
+void vm_exit_irq(NVIC_CONTROLLER *ctrl) {
+    if (ctrl->stack_depth > 0) {
+        ctrl->current_prio = ctrl->prio_stack[--ctrl->stack_depth];
+    } else {
+        ctrl->current_prio = NO_IRQ_ACTIVE; // Retour au programme principal
+    }
+}
+
+// =========================================================================
+// TIME
+// =========================================================================
+
+#include "os_thread.h"
+
+typedef struct {
+    // ... vos champs existants (regs, ram, pc, halted...)
+    NVIC_CONTROLLER nvic;
+    bool sleeping;           // Mis à true par l'instruction HLT/WFI
+    
+    // Uniquement utilisés pendant le sommeil :
+    os_mutex_t sleep_mtx;
+    os_cond_t sleep_cnd;
+} QUARTZ;
+
+#endif
+// =========================================================================
 // PROCESSEUR
 // =========================================================================
 
@@ -257,6 +377,8 @@ typedef struct {
     uint8_t  ptr_size; // 4 (68000), 8 (x86_64), 2 (6502)
     uint16_t sp_reg;   // REG_A7 (68000), REG_RSP (x86_64)
     uint16_t reg_base; // REG_D0 (68000), REG_RAX (x86_64), REG_6502_X (6502)
+
+    uint16_t ret_reg;
 } ARCH_LIFT_INFO;
 
 //Virtual core
@@ -267,7 +389,15 @@ typedef struct {
     size_t   ram_size;
     uint64_t pc;            // Program Counter
     bool     big_endian;    // true pour 68000, false pour 6502/x86
-    bool     halted;
+    bool     halted;        // Halt process
+    
+#ifdef VM_USE_IRQ_AND_TIME
+    NVIC_CONTROLLER nvic;       // Contrôleur d'interruptions prioritaire et imbriqué
+    bool            sleeping;   // Mis à true par l'instruction HLT / WFI
+    os_mutex_t      sleep_mtx;  // Verrou pour l'attente conditionnelle (0 % CPU)
+    os_cond_t       sleep_cnd;  // Signal de réveil envoyé par vm_raise_irq()
+#endif
+
 } VIRTUAL_MACHINE;
 
 // =========================================================================
@@ -314,21 +444,6 @@ static void vm_write(VIRTUAL_MACHINE *vm, VARIABLE v, uint64_t val) {
 }
 
 // =========================================================================
-// IRQ
-// =========================================================================
-
-void vm_trigger_irq(VIRTUAL_MACHINE *vm, ARCH_LIFT_INFO arch, uint64_t vector_addr) {
-    // 1. Empiler le PC courant (2 octets pour 6502/AVR, 4 octets pour 68000)
-    VARIABLE sp = var_reg(arch.ptr_size, arch.sp_reg);
-    uint64_t cur_sp = vm_read(vm, sp) - arch.ptr_size;
-    vm_write(vm, sp, cur_sp);
-    vm_write(vm, (VARIABLE){ SPACE_RAM, arch.ptr_size, cur_sp }, vm->pc);
-
-    // 2. Sauter vers le vecteur d'interruption (ex: 0x0020 pour Timer0 Overflow sur Arduino)
-    vm->pc = vector_addr;
-}
-
-// =========================================================================
 // PROCESSEUR EXECUTE
 // =========================================================================
 
@@ -370,6 +485,10 @@ void vm_exec_ir(VIRTUAL_MACHINE *vm, const Instructions *ir, uint8_t ins_size) {
             case UOP_SHR:   vm_write(vm, op->out, a >> b); break;
             case UOP_SAR:   vm_write(vm, op->out, (uint64_t)(sa >> b)); break;
 
+            case UOP_NEQ:   vm_write(vm, op->out, a != b  ? 1 : 0); break;
+            case UOP_SLTE:  vm_write(vm, op->out, sa <= sb ? 1 : 0); break;
+            case UOP_SGT:   vm_write(vm, op->out, sa > sb  ? 1 : 0); break;
+            case UOP_SGE:   vm_write(vm, op->out, sa >= sb ? 1 : 0); break;
             case UOP_EQ:    vm_write(vm, op->out, a == b ? 1 : 0); break;
             case UOP_LT:    vm_write(vm, op->out, a < b  ? 1 : 0); break;
             case UOP_SLT:   vm_write(vm, op->out, sa < sb ? 1 : 0); break;
@@ -792,6 +911,14 @@ const INSTRUCTION_DEF LEXICON_X86_64[] = {
     { 0xFF,   0x8D,   -1, UOP_LEA,  0, FL_NONE, { ENC_MODRM_REG,  ENC_MODRM_RM },  "lea",    "Load effective address" },
     { 0xFF,   0x63,   -1, UOP_EXT,  4, FL_NONE, { ENC_MODRM_REG,  ENC_MODRM_RM },  "movsxd", "Move doubleword to quadword with sign-extension" },
 
+    // --- Groupe 2 (0xD1 / 0xC1 : Décalages logiques et arithmétiques SHL, SHR, SAR) ---
+    { 0xFF,   0xD1,    4, UOP_SHL,  0, FL_ZNCV, { ENC_MODRM_RM,   ENC_NONE },      "shl",    "Shift left by 1" },
+    { 0xFF,   0xD1,    5, UOP_SHR,  0, FL_ZNCV, { ENC_MODRM_RM,   ENC_NONE },      "shr",    "Logical shift right by 1" },
+    { 0xFF,   0xD1,    7, UOP_SAR,  0, FL_ZNCV, { ENC_MODRM_RM,   ENC_NONE },      "sar",    "Arithmetic shift right by 1" },
+    { 0xFF,   0xC1,    4, UOP_SHL,  0, FL_ZNCV, { ENC_MODRM_RM,   ENC_IMM8 },      "shl",    "Shift left by imm8" },
+    { 0xFF,   0xC1,    5, UOP_SHR,  0, FL_ZNCV, { ENC_MODRM_RM,   ENC_IMM8 },      "shr",    "Logical shift right by imm8" },
+    { 0xFF,   0xC1,    7, UOP_SAR,  0, FL_ZNCV, { ENC_MODRM_RM,   ENC_IMM8 },      "sar",    "Arithmetic shift right by imm8" },
+    
     // --- Arithmétique & Logique (r/m, reg) ---
     { 0xFF,   0x01,   -1, UOP_ADD,  0, FL_ZNCV, { ENC_MODRM_RM,   ENC_MODRM_REG }, "add",    "Add register to r/m" },
     { 0xFF,   0x03,   -1, UOP_ADD,  0, FL_ZNCV, { ENC_MODRM_REG,  ENC_MODRM_RM },  "add",    "Add r/m to register" },
@@ -1456,6 +1583,259 @@ const ParamDecoder PARAM_DECODERS[] = {
     
 };
 
+// Vérifie si deux variables désignent le même registre ou temporaire
+static bool same_var(VARIABLE a, VARIABLE b) {
+    return a.space == b.space && a.data == b.data && a.size == b.size;
+}
+
+static bool is_flag_reg(VARIABLE v, uint32_t flag_id) {
+    return v.space == SPACE_REG && v.data == var_reg(1, flag_id).data;
+}
+
+static bool is_any_flag(VARIABLE v) {
+    return is_flag_reg(v, REG_FLAG_Z) || is_flag_reg(v, REG_FLAG_N) ||
+           is_flag_reg(v, REG_FLAG_V) || is_flag_reg(v, REG_FLAG_C);
+}
+
+static bool is_const_val(VARIABLE v, uint64_t val) {
+    return v.space == SPACE_CONST && v.data == val;
+}
+
+// Vérifie qu'un registre n'a pas été modifié entre idx_start et idx_end (exclus)
+static bool is_var_unmodified(const Instructions *ir, VARIABLE v, int idx_start, int idx_end) {
+    if (v.space == SPACE_CONST) return true;
+    for (int i = idx_start + 1; i < idx_end; i++) {
+        if (ir->data[i].op == UOP_NOP) continue;
+        if (same_var(ir->data[i].out, v)) return false;
+    }
+    return true;
+}
+
+// Trouve la dernière instruction (avant 'before_idx') qui a écrit dans 'target'
+static int find_last_def(const Instructions *ir, VARIABLE target, int before_idx) {
+    if (target.space == SPACE_CONST) return -1;
+    for (int i = before_idx - 1; i >= 0; i--) {
+        if (ir->data[i].op == UOP_NOP) continue;
+        if (same_var(ir->data[i].out, target)) return i;
+    }
+    return -1;
+}
+
+void simplify_flags(Instructions *ir) {
+    if (!ir || ir->count == 0) return;
+
+    // 1. Parcourir les CBRANCH et plier les conditions sur les flags
+    for (int i = 0; i < (int)ir->count; i++) {
+        OPERATION *br = &ir->data[i];
+        if (br->op != UOP_CBRANCH) continue;
+
+        VARIABLE cond = br->in0;
+        bool negated = false;
+
+        // Déplier un éventuel NOT logique : t = XOR(x, 1)
+        // Déplier un éventuel NOT logique : t = XOR(x, 1)
+        int def_c = find_last_def(ir, cond, i);
+        int temp_slot = (def_c >= 0 && ir->data[def_c].out.space == SPACE_TEMP) ? def_c : -1;
+
+        if (def_c >= 0 && ir->data[def_c].op == UOP_XOR && is_const_val(ir->data[def_c].in1, 1)) {
+            negated = !negated;
+            cond = ir->data[def_c].in0;
+            def_c = find_last_def(ir, cond, def_c);
+            if (def_c >= 0 && ir->data[def_c].out.space == SPACE_TEMP) {
+                temp_slot = def_c;
+            }
+        }
+
+        // Déterminer quel pattern de flags est testé :
+        // Pattern 1 : Z seul (JE / JNE)
+        // Pattern 2 : N ^ V (JL / JGE)
+        // Pattern 3 : Z | (N ^ V) (JLE / JG)
+        enum { PAT_NONE, PAT_Z, PAT_NV, PAT_Z_OR_NV } pat = PAT_NONE;
+
+        if (is_flag_reg(cond, REG_FLAG_Z)) {
+            pat = PAT_Z;
+        } else if (def_c >= 0 && ir->data[def_c].op == UOP_XOR) {
+            OPERATION *xop = &ir->data[def_c];
+            if ((is_flag_reg(xop->in0, REG_FLAG_N) && is_flag_reg(xop->in1, REG_FLAG_V)) ||
+                (is_flag_reg(xop->in0, REG_FLAG_V) && is_flag_reg(xop->in1, REG_FLAG_N))) {
+                pat = PAT_NV;
+            }
+        } else if (def_c >= 0 && ir->data[def_c].op == UOP_OR) {
+            OPERATION *oop = &ir->data[def_c];
+            VARIABLE other = {0};
+            if (is_flag_reg(oop->in0, REG_FLAG_Z))      other = oop->in1;
+            else if (is_flag_reg(oop->in1, REG_FLAG_Z)) other = oop->in0;
+
+            int def_nv = find_last_def(ir, other, def_c);
+            if (def_nv >= 0 && ir->data[def_nv].op == UOP_XOR) {
+                OPERATION *xop = &ir->data[def_nv];
+                if ((is_flag_reg(xop->in0, REG_FLAG_N) && is_flag_reg(xop->in1, REG_FLAG_V)) ||
+                    (is_flag_reg(xop->in0, REG_FLAG_V) && is_flag_reg(xop->in1, REG_FLAG_N))) {
+                    pat = PAT_Z_OR_NV;
+                }
+            }
+        }
+
+        if (pat == PAT_NONE) continue;
+
+        // Remonter à l'instruction qui a défini Z (ex: Z = EQ(res, 0))
+        int def_z = find_last_def(ir, var_reg(1, REG_FLAG_Z), i);
+        if (def_z < 0 || ir->data[def_z].op != UOP_EQ || !is_const_val(ir->data[def_z].in1, 0)) {
+            continue;
+        }
+
+        VARIABLE tested_res = ir->data[def_z].in0;
+        VARIABLE lhs = tested_res;
+        VARIABLE rhs = var_const(tested_res.size, 0);
+        int origin_idx = def_z;
+
+        // Voir si 'tested_res' provient d'un SUB (CMP/DEC) ou d'un AND x, x (TEST)
+        int def_res = find_last_def(ir, tested_res, def_z + 1);
+        if (def_res >= 0) {
+            OPERATION *rop = &ir->data[def_res];
+            if (rop->op == UOP_SUB) {
+                lhs = rop->in0;
+                rhs = rop->in1;
+                origin_idx = def_res;
+            } else if (rop->op == UOP_AND && same_var(rop->in0, rop->in1)) {
+                // Cas "test ecx, ecx" -> comparaison directe de ecx avec 0
+                lhs = rop->in0;
+                rhs = var_const(rop->in0.size, 0);
+                origin_idx = def_res;
+            }
+        }
+
+        // Vérifier que lhs et rhs sont toujours valides au moment du saut !
+        // (Note : si l'instruction était "dec ecx", ecx contient déjà la valeur décrémentée,
+        // donc on compare directement le nouveau ecx avec 0).
+        if (!is_var_unmodified(ir, lhs, origin_idx - 1, i) ||
+            !is_var_unmodified(ir, rhs, origin_idx - 1, i)) {
+            lhs = tested_res;
+            rhs = var_const(tested_res.size, 0);
+            if (!is_var_unmodified(ir, lhs, def_z, i)) continue;
+        }
+
+        // Choisir le nouvel opcode de comparaison haut niveau
+        uint8_t new_cmp = UOP_NOP;
+        if (pat == PAT_Z)            new_cmp = negated ? UOP_NEQ  : UOP_EQ;
+        else if (pat == PAT_NV)      new_cmp = negated ? UOP_SGE  : UOP_SLT;
+        else if (pat == PAT_Z_OR_NV) new_cmp = negated ? UOP_SGT  : UOP_SLTE;
+
+        // Remplacer la condition du CBRANCH par une comparaison directe
+        // Remplacer la condition du CBRANCH par une comparaison directe
+        VARIABLE new_cond = var_temp(1, 250); // temporaire dédié au branchement
+
+        int slot = temp_slot;
+        if (slot < 0 && i > 0 && is_any_flag(ir->data[i - 1].out)) {
+            slot = i - 1; // Réutilise l'emplacement d'un calcul de flag juste avant (ex: JE direct)
+        }
+
+        if (slot >= 0) {
+            ir->data[slot].op  = new_cmp;
+            ir->data[slot].out = new_cond;
+            ir->data[slot].in0 = lhs;
+            ir->data[slot].in1 = rhs;
+
+            br->in0 = new_cond; // br->op reste UOP_CBRANCH et br->in1 garde la cible !
+        }
+    }
+
+    // 2. Dead Code Elimination (DCE) simple sur les flags et temporaires inutilisés
+    for (int i = (int)ir->count - 1; i >= 0; i--) {
+        OPERATION *op = &ir->data[i];
+        if (op->op == UOP_NOP || op->op == UOP_STORE || op->op == UOP_JMP || op->op == UOP_CBRANCH) {
+            continue;
+        }
+        if (op->out.size == 0) continue;
+
+        // Si l'instruction écrit uniquement un flag ou un temporaire
+        if (is_any_flag(op->out) || op->out.space == SPACE_TEMP) {
+            bool used = false;
+            for (int j = i + 1; j < (int)ir->count; j++) {
+                if (ir->data[j].op == UOP_NOP) continue;
+                if (same_var(ir->data[j].in0, op->out) || same_var(ir->data[j].in1, op->out)) {
+                    used = true;
+                    break;
+                }
+                // Si le même flag/temp est réécrit avant d'être lu, cette définition est morte
+                if (same_var(ir->data[j].out, op->out)) {
+                    break;
+                }
+            }
+            if (!used) {
+                op->op = UOP_NOP;
+            }
+        }
+    }
+}
+
+/* =========================================================================
+ * CONSTRUCTION DES BLOCS DE BASES
+ * ========================================================================= */
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+/* =========================================================================
+ * CONSTRUCTION DES BLOCS DE BASES
+ * ========================================================================= */
+
+ typedef struct {
+    uint64_t     start_addr;       // Adresse de début du bloc
+    uint64_t     end_addr;         // Adresse de fin (adresse de la dernière instruction + sa taille)
+    Instructions ir;               // Toutes les micro-opérations du bloc fusionnées
+
+    int          next_fallthrough; // Index du bloc suivant (branche FALSE ou suite séquentielle), -1 si fin
+    int          next_branch;      // Index du bloc cible d'un JMP ou CBRANCH (branche TRUE), -1 si aucun
+} BasicBlock;
+
+VEC_DEF(BasicBlock, BlockList);
+VEC_DEF(uint64_t, AddrList);
+
+static int cmp_u64(const void *a, const void *b) {
+    uint64_t va = *(const uint64_t *)a;
+    uint64_t vb = *(const uint64_t *)b;
+    return (va > vb) - (va < vb);
+}
+
+// Trouve l'index d'un bloc à partir de son adresse de départ
+static int find_block_by_addr(const BlockList *blocks, uint64_t addr) {
+    for (size_t i = 0; i < blocks->count; i++) {
+        if (blocks->data[i].start_addr == addr) return (int)i;
+    }
+    return -1;
+}
+
+// Renumérote les temporaires d'une VARIABLE pour éviter les collisions entre instructions d'un même bloc
+static VARIABLE remap_temp(VARIABLE v, uint64_t temp_base) {
+    if (v.space == SPACE_TEMP) v.data += temp_base;
+    return v;
+}
+
 /* =========================================================================
  * 2. TABLES DE NOMS SÉPARÉES (Uniquement pour l'affichage)
  * ========================================================================= */
@@ -1668,14 +2048,23 @@ static void print_variable(VARIABLE v, ARCH_LIFT_INFO arch) {
             break;
     }
 }
+//----------------------------------------------------------------------------------------------------------
 
+
+
+
+
+
+
+//----------------------------------------------------------------------------------------------------------
 static const char *UOP_NAMES[] = {
     [UOP_NOP]   = "NOP",   [UOP_COPY]    = "COPY",  [UOP_LOAD] = "LOAD",  [UOP_STORE] = "STORE",
     [UOP_ADD]   = "ADD",   [UOP_SUB]     = "SUB",   [UOP_MUL]  = "MUL",   [UOP_DIV]   = "DIV",
     [UOP_SDIV]  = "SDIV",  [UOP_REM]     = "REM",   [UOP_SREM] = "SREM",  [UOP_AND]   = "AND",
     [UOP_OR]    = "OR",    [UOP_XOR]     = "XOR",   [UOP_SHL]  = "SHL",   [UOP_SHR]   = "SHR",
     [UOP_SAR]   = "SAR",   [UOP_EQ]      = "EQ",    [UOP_LT]   = "LT",    [UOP_SLT]   = "SLT",
-    [UOP_JMP]   = "JMP",   [UOP_SCARRY] = "SCARRY", [UOP_SBORROW]   = "SBORROW",    
+    [UOP_JMP]   = "JMP",   [UOP_SCARRY] = "SCARRY", [UOP_SBORROW]   = "SBORROW",  
+    [UOP_NEQ] = "NEQ", [UOP_SLTE] = "SLTE", [UOP_SGT] = "SGT", [UOP_SGE] = "SGE",  
 };
 
 void print_ir(const Instructions *ir, ARCH_LIFT_INFO arch) {
@@ -1901,6 +2290,837 @@ void lift_instruction(const INSTRUCTION *ins, const INSTRUCTION_DEF *lexicon,
     if (res.size > 0 && (def->flags & FL_Z)) emit_op(ir, UOP_EQ,  flag_z, res, var_const(width, 0));
     if (res.size > 0 && (def->flags & FL_N)) emit_op(ir, UOP_SLT, flag_n, res, var_const(width, 0));
 }
+
+// Helper : retourne vrai si l'opération à l'index `k` est le JMP final d'un UOP_CALL
+static bool is_call_jmp(const Instructions *ir, size_t k) {
+    if (k < 2 || ir->data[k].op != UOP_JMP) return false;
+    return (ir->data[k - 1].op == UOP_STORE && ir->data[k - 2].op == UOP_SUB);
+}
+
+// Construit le CFG d'une fonction à partir de ses instructions déjà liftées
+// (en supposant que chaque INSTRUCTION 'ins' possède ins->address, ins->size et ins->ir)
+BlockList build_cfg(const INSTRUCTION *ins_list, size_t ins_count,
+                    const INSTRUCTION_DEF *lexicon, ARCH_LIFT_INFO arch) {
+    BlockList blocks = {0};
+    if (!ins_list || ins_count == 0) return blocks;
+
+    uint64_t func_start = ins_list->address;
+    uint64_t func_end   = ins_list[ins_count - 1].address + ins_list[ins_count - 1].size;
+
+    // 1. Collecte des adresses "leaders" (débuts de blocs)
+    AddrList leaders = {0};
+    vec_push(&leaders, func_start);
+
+    Instructions tmp_ir = {0};
+    for (size_t i = 0; i < ins_count; i++) {
+        const INSTRUCTION *ins = &ins_list[i];
+        uint64_t next_addr = ins->address + ins->size;
+
+        tmp_ir.count = 0;
+        lift_instruction(ins, lexicon, arch, &tmp_ir);
+
+        for (size_t k = 0; k < tmp_ir.count; k++) {
+            const OPERATION *op = &tmp_ir.data[k];
+            if (op->op == UOP_CBRANCH || (op->op == UOP_JMP && !is_call_jmp(&tmp_ir, k))) {
+                VARIABLE target = (op->op == UOP_JMP) ? op->in0 : op->in1;
+                if (target.space == SPACE_CONST && target.data >= func_start && target.data < func_end) {
+                    vec_push(&leaders, target.data);
+                }
+                if (next_addr < func_end) {
+                    vec_push(&leaders, next_addr);
+                }
+            }
+        }
+    }
+
+    // Tri et dédoublonnage des leaders
+    qsort(leaders.data, leaders.count, sizeof(uint64_t), cmp_u64);
+    size_t unique_cnt = 0;
+    for (size_t i = 0; i < leaders.count; i++) {
+        if (i == 0 || leaders.data[i] != leaders.data[i - 1]) {
+            leaders.data[unique_cnt++] = leaders.data[i];
+        }
+    }
+    leaders.count = unique_cnt;
+
+    // 2. Création des blocs de base
+    for (size_t b = 0; b < leaders.count; b++) {
+        BasicBlock blk = {0};
+        blk.start_addr       = leaders.data[b];
+        blk.next_fallthrough = -1;
+        blk.next_branch      = -1;
+        vec_push(&blocks, blk);
+    }
+    vec_free(&leaders);
+
+    // 3. Remplissage des blocs avec les micro-opérations IR
+    int cur_blk = 0;
+    uint64_t temp_base = 0;
+
+    for (size_t i = 0; i < ins_count; i++) {
+        const INSTRUCTION *ins = &ins_list[i];
+
+        while (cur_blk + 1 < (int)blocks.count && ins->address >= blocks.data[cur_blk + 1].start_addr) {
+            cur_blk++;
+            temp_base = 0;
+        }
+
+        BasicBlock *blk = &blocks.data[cur_blk];
+        blk->end_addr = ins->address + ins->size;
+
+        tmp_ir.count = 0;
+        lift_instruction(ins, lexicon, arch, &tmp_ir);
+
+        uint64_t max_tmp = 0;
+        for (size_t k = 0; k < tmp_ir.count; k++) {
+            OPERATION op = tmp_ir.data[k];
+            op.out = remap_temp(op.out, temp_base);
+            op.in0 = remap_temp(op.in0, temp_base);
+            op.in1 = remap_temp(op.in1, temp_base);
+
+            if (op.out.space == SPACE_TEMP && op.out.data + 1 > max_tmp) max_tmp = op.out.data + 1;
+            if (op.in0.space == SPACE_TEMP && op.in0.data + 1 > max_tmp) max_tmp = op.in0.data + 1;
+            if (op.in1.space == SPACE_TEMP && op.in1.data + 1 > max_tmp) max_tmp = op.in1.data + 1;
+
+            vec_push(&blk->ir, op);
+        }
+        temp_base += max_tmp;
+    }
+    vec_free(&tmp_ir);
+
+    // 4. Liaison des arcs (fallthrough et branch)
+    for (size_t b = 0; b < blocks.count; b++) {
+        BasicBlock *blk = &blocks.data[b];
+        bool ends_with_uncond_jmp = false;
+
+        for (size_t k = 0; k < blk->ir.count; k++) {
+            const OPERATION *op = &blk->ir.data[k];
+            if (op->op == UOP_JMP && !is_call_jmp(&blk->ir, k)) {
+                ends_with_uncond_jmp = true;
+                if (op->in0.space == SPACE_CONST) {
+                blk->next_branch = find_block_by_addr(&blocks, op->in0.data);
+                }
+            } else if (op->op == UOP_CBRANCH) {
+                if (op->in1.space == SPACE_CONST) {
+                    blk->next_branch = find_block_by_addr(&blocks, op->in1.data);
+                }
+            }
+        }
+
+        if (!ends_with_uncond_jmp && b + 1 < blocks.count) {
+            blk->next_fallthrough = (int)(b + 1);
+        }
+    }
+
+    return blocks;
+}
+
+typedef enum {
+    REG_BLOCK,     // Un BasicBlock simple
+    REG_SEQ,       // Séquence : A ; B
+    REG_IF,        // if (cond) { then_reg } else { else_reg }
+    REG_DO_WHILE,  // do { body } while (cond);
+    REG_WHILE      // while (cond) { body }
+} RegionType;
+
+typedef struct Region {
+    RegionType     type;
+    int            block_idx;   // Si REG_BLOCK
+    OPERATION      cond_op;     // Condition (ex: t250 = SLTE(ecx, 0))
+    bool           negate_cond; // true si on prend la branche fallthrough (faux du saut)
+    struct Region *left;        // then_reg ou body
+    struct Region *right;       // else_reg ou suite de séquence
+} Region;
+
+// Récupère l'opération de comparaison qui alimente le CBRANCH d'un bloc
+static OPERATION extract_branch_cond(const BasicBlock *blk) {
+    OPERATION empty = {0};
+    if (blk->ir.count < 2) return empty;
+    const OPERATION *br = &blk->ir.data[blk->ir.count - 1];
+    if (br->op != UOP_CBRANCH) return empty;
+
+    // Cherche l'instruction qui produit br->in0
+    int cond_idx = -1;
+    for (int i = (int)blk->ir.count - 2; i >= 0; i--) {
+        if (blk->ir.data[i].op == UOP_NOP) continue;
+        if (same_var(blk->ir.data[i].out, br->in0)) {
+            cond_idx = i;
+            break;
+        }
+    }
+    if (cond_idx < 0) return empty;
+
+    OPERATION cond = blk->ir.data[cond_idx];
+
+    // Cas spécifique UOP_DBRA : loop_ok = XOR(is_end, 1) où is_end = EQ(reg, 0xFFFF)
+    if (cond.op == UOP_XOR && is_const_val(cond.in1, 1)) {
+        for (int j = cond_idx - 1; j >= 0; j--) {
+            if (blk->ir.data[j].op == UOP_NOP) continue;
+            if (same_var(blk->ir.data[j].out, cond.in0) && blk->ir.data[j].op == UOP_EQ) {
+                OPERATION neq = blk->ir.data[j];
+                neq.op = UOP_NEQ;
+                return neq;
+            }
+        }
+    }
+
+    return cond;
+}
+
+static Region *new_region(RegionType type) {
+    Region *r = calloc(1, sizeof(Region));
+    r->type = type;
+    r->block_idx = -1;
+    return r;
+}
+
+// Construit l'arbre structuré entre 'cur' et 'stop_block' (exclus)
+// Ajoute `bool *visited` en paramètre de `structure_cfg` :
+Region *structure_cfg(const BlockList *blocks, int cur, int stop_block, bool *visited) {
+    if (cur < 0 || cur >= (int)blocks->count || cur == stop_block) return NULL;
+    if (visited[cur]) return NULL;
+
+    const BasicBlock *blk = &blocks->data[cur];
+
+    // 1. Détection d'une boucle multi-blocs (ex: boucle infinie Arduino `while (1)` ou `do ... while`)
+    int back_src = -1;
+    for (int b = cur + 1; b < (int)blocks->count && b != stop_block; b++) {
+        if (!visited[b] && blocks->data[b].next_branch == cur) {
+            back_src = b;
+            break;
+        }
+    }
+
+    
+    if (back_src != -1) {
+        const BasicBlock *tail = &blocks->data[back_src];
+        bool is_infinite = (tail->next_fallthrough == -1);
+
+        // Si `cur` a un branchement conditionnel de sortie (> back_src) et `tail` reboucle inconditionnellement,
+        // alors c'est un vrai `while (!cond) { body }` (et non `while (1)`) !
+        if (is_infinite && blk->next_branch > back_src && blk->next_fallthrough != -1) {
+            visited[cur] = true;
+            visited[back_src] = true;
+
+            Region *wh = new_region(REG_WHILE);
+            wh->cond_op     = extract_branch_cond(blk);
+            wh->negate_cond = true; // On boucle tant que le saut de sortie n'est PAS pris
+
+            Region *body = structure_cfg(blocks, blk->next_fallthrough, back_src, visited);
+            Region *tail_reg = new_region(REG_BLOCK);
+            tail_reg->block_idx = back_src;
+            if (body) {
+                Region *seq_b = new_region(REG_SEQ);
+                seq_b->left = body; seq_b->right = tail_reg;
+                wh->left = seq_b;
+            } else {
+                wh->left = tail_reg;
+            }
+
+            // Bloc `cur` (instructions avant le test) + `wh` + suite après `blk->next_branch`
+            Region *self = new_region(REG_BLOCK);
+            self->block_idx = cur;
+            Region *seq1 = new_region(REG_SEQ);
+            seq1->left = self; seq1->right = wh;
+
+            Region *after = structure_cfg(blocks, blk->next_branch, stop_block, visited);
+            if (!after) return seq1;
+            Region *seq2 = new_region(REG_SEQ);
+            seq2->left = seq1; seq2->right = after;
+            return seq2;
+        }
+
+            Region *loop = new_region(is_infinite ? REG_WHILE : REG_DO_WHILE);
+            if (is_infinite) {
+                loop->cond_op.op  = UOP_NEQ;
+                loop->cond_op.in0 = var_const(1, 1);
+                loop->cond_op.in1 = var_const(1, 0);
+            } else {
+                loop->cond_op = extract_branch_cond(tail);
+            }
+
+            // Structurer le corps de la boucle de `cur` jusqu'à `back_src`
+            loop->left = structure_cfg(blocks, cur, back_src + 1, visited);
+
+            // Continuer après la boucle (si elle a une sortie)
+            int exit_blk = is_infinite ? (back_src + 1) : tail->next_fallthrough;
+            Region *after = structure_cfg(blocks, exit_blk, stop_block, visited);
+            if (!after) return loop;
+
+            Region *seq = new_region(REG_SEQ);
+            seq->left  = loop;
+            seq->right = after;
+            return seq;
+        }
+    visited[cur] = true;
+    Region *self = new_region(REG_BLOCK);
+    self->block_idx = cur;
+
+    // Cas 1 : Auto-boucle sur un seul bloc (do { ... } while (cond);)
+    // Cas 1 : Auto-boucle sur un seul bloc (do { ... } while (cond);)
+    if (blk->next_branch == cur) {
+        bool is_infinite = (blk->next_fallthrough == -1);
+        Region *loop = new_region(is_infinite ? REG_WHILE : REG_DO_WHILE);
+        if (is_infinite) {
+            loop->cond_op.op  = UOP_NEQ;
+            loop->cond_op.in0 = var_const(1, 1);
+            loop->cond_op.in1 = var_const(1, 0);
+        } else {
+            loop->cond_op = extract_branch_cond(blk);
+        }
+        loop->left = self;
+
+        Region *after = structure_cfg(blocks, blk->next_fallthrough, stop_block, visited);
+        if (!after) return loop;
+
+        Region *seq = new_region(REG_SEQ);
+        seq->left  = loop;
+        seq->right = after;
+        return seq;
+    }
+
+    // Cas 2 : Branchement conditionnel en avant (while pré-testé, if/else, ou if simple)
+    if (blk->next_branch != -1 && blk->next_fallthrough != -1) {
+        int b_true  = blk->next_branch;
+        int b_false = blk->next_fallthrough;
+        OPERATION cond = extract_branch_cond(blk);
+
+        if (b_true > b_false) {
+            int last_inside = b_true - 1;
+            const BasicBlock *end_blk = &blocks->data[last_inside];
+
+            // Sous-cas 2a : Boucle while (!cond) { ... } (le bloc avant b_true reboucle vers cur)
+            if (end_blk->next_fallthrough == -1 && end_blk->next_branch == cur) {
+                Region *wh = new_region(REG_WHILE);
+                wh->cond_op     = cond;
+                wh->negate_cond = true; // On reste dans la boucle tant que le saut de sortie n'est pas pris
+                wh->left        = structure_cfg(blocks, b_false, b_true, visited);
+
+                Region *seq1 = new_region(REG_SEQ);
+                seq1->left  = self;
+                seq1->right = wh;
+
+                Region *after = structure_cfg(blocks, b_true, stop_block, visited);
+                if (!after) return seq1;
+
+                Region *seq2 = new_region(REG_SEQ);
+                seq2->left  = seq1;
+                seq2->right = after;
+                return seq2;
+            }
+
+            // Sous-cas 2b : if (!cond) { ... } else { ... } (le bloc avant b_true saute par-dessus b_true vers merge)
+            if (end_blk->next_fallthrough == -1 && end_blk->next_branch > b_true &&
+                (stop_block == -1 || end_blk->next_branch <= stop_block)) {
+                int merge = end_blk->next_branch;
+
+                Region *if_else = new_region(REG_IF);
+                if_else->cond_op     = cond;
+                if_else->negate_cond = true;
+                if_else->left  = structure_cfg(blocks, b_false, merge, visited); // branche THEN
+                if_else->right = structure_cfg(blocks, b_true, merge, visited);  // branche ELSE
+
+                Region *seq1 = new_region(REG_SEQ);
+                seq1->left  = self;
+                seq1->right = if_else;
+
+                Region *after = structure_cfg(blocks, merge, stop_block, visited);
+                if (!after) return seq1;
+
+                Region *seq2 = new_region(REG_SEQ);
+                seq2->left  = seq1;
+                seq2->right = after;
+                return seq2;
+            }
+
+            // Sous-cas 2c : if (!cond) { ... } simple (sans else)
+            Region *if_reg = new_region(REG_IF);
+            if_reg->cond_op     = cond;
+            if_reg->negate_cond = true;
+            if_reg->left        = structure_cfg(blocks, b_false, b_true, visited);
+
+            Region *seq1 = new_region(REG_SEQ);
+            seq1->left  = self;
+            seq1->right = if_reg;
+
+            Region *after = structure_cfg(blocks, b_true, stop_block, visited);
+            if (!after) return seq1;
+
+            Region *seq2 = new_region(REG_SEQ);
+            seq2->left  = seq1;
+            seq2->right = after;
+            return seq2;
+        }
+    }
+
+    // Cas 3 : Suite séquentielle ou saut en avant
+    int next = (blk->next_branch != -1) ? blk->next_branch : blk->next_fallthrough;
+    if (stop_block != -1 && next >= stop_block) next = -1;
+    Region *after = structure_cfg(blocks, next, stop_block, visited);
+    if (!after) return self;
+
+    Region *seq = new_region(REG_SEQ);
+    seq->left  = self;
+    seq->right = after;
+    return seq;
+}
+
+
+
+//----------------------------------------------------------------------------------------------------------
+
+
+
+
+
+
+
+//----------------------------------------------------------------------------------------------------------
+
+
+// Affiche l'indentation courante
+static void print_indent(int indent) {
+    for (int i = 0; i < indent; i++) printf("    ");
+}
+
+// Formate une VARIABLE en C (registre, constante, temporaire ou déréférencement RAM)
+static void print_c_var(VARIABLE v, ARCH_LIFT_INFO arch) {
+    if (v.space == SPACE_CONST) {
+        if (v.data == 0) printf("0");
+        else if (v.data < 16) printf("%llu", (unsigned long long)v.data);
+        else printf("0x%llx", (unsigned long long)v.data);
+    } else if (v.space == SPACE_REG) {
+        uint64_t slot = v.data / 8;
+
+        // 1. Drapeaux universels (slots 36..39)
+        if (slot >= VM_FLAG_SLOT && slot <= VM_FLAG_SLOT + 3) {
+            printf("%s", REG_NAMES[REG_FLAG_Z + (slot - VM_FLAG_SLOT)]);
+            return;
+        }
+
+        // 2. Registres x86/x86_64 32 bits (eax..r15d) si taille == 4 et architecture x86
+        if (arch.reg_base == REG_RAX && v.size == 4 && slot < 16) {
+            printf("%s", REG_NAMES[REG_EAX + slot]);
+            return;
+        }
+
+        // 3. Tous les autres registres (rax..rip, d0..sr, X/Y/A, r0..sp)
+        uint64_t reg_idx = arch.reg_base + slot;
+        if (reg_idx < REG_COUNT) printf("%s", REG_NAMES[reg_idx]);
+        else printf("reg_%llu", (unsigned long long)slot);
+    } else if (v.space == SPACE_TEMP) {
+        printf("t%llu", (unsigned long long)v.data);
+    } else if (v.space == SPACE_RAM) {
+        printf("*(uint%u_t *)0x%llx", v.size * 8, (unsigned long long)v.data);
+    }
+}
+
+// Affiche une condition (OPERATION de comparaison) en C, avec inversion éventuelle
+static void print_c_cond(OPERATION cond, bool negate,ARCH_LIFT_INFO arch) {
+    uint8_t op = cond.op;
+    if (negate) {
+        switch (op) {
+            case UOP_EQ:   op = UOP_NEQ;  break;
+            case UOP_NEQ:  op = UOP_EQ;   break;
+            case UOP_SLT:  op = UOP_SGE;  break;
+            case UOP_SGE:  op = UOP_SLT;  break;
+            case UOP_SLTE: op = UOP_SGT;  break;
+            case UOP_SGT:  op = UOP_SLTE; break;
+            default: break;
+        }
+    }
+
+    // Cast signé si comparaison signée
+    bool is_signed = (op == UOP_SLT || op == UOP_SGE || op == UOP_SLTE || op == UOP_SGT);
+    if (is_signed && cond.in0.space != SPACE_CONST) {
+        printf("(int%u_t)", cond.in0.size * 8);
+    }
+    print_c_var(cond.in0,arch);
+
+    switch (op) {
+        case UOP_EQ:   printf(" == "); break;
+        case UOP_NEQ:  printf(" != "); break;
+        case UOP_LT:
+        case UOP_SLT:  printf(" < ");  break;
+        case UOP_SGE:  printf(" >= "); break;
+        case UOP_SLTE: printf(" <= "); break;
+        case UOP_SGT:  printf(" > ");  break;
+        default:       printf(" /* op %u */ ", op); break;
+    }
+
+    print_c_var(cond.in1,arch);
+}
+
+// Compte combien de fois le temporaire `tmp` est lu après `def_idx` (avant d'être éventuellement réécrit)
+static int count_temp_uses(const BasicBlock *blk, VARIABLE tmp, size_t def_idx) {
+    int uses = 0;
+    for (size_t j = def_idx + 1; j < blk->ir.count; j++) {
+        const OPERATION *op = &blk->ir.data[j];
+        if (op->op == UOP_NOP) continue;
+        if (same_var(op->in0, tmp)) uses++;
+        if (same_var(op->in1, tmp)) uses++;
+        if (same_var(op->out, tmp)) break;
+    }
+    return uses;
+}
+
+// Vérifie qu'un temporaire défini à `def_idx` peut être replié sans danger à `use_idx`
+static bool can_fold_temp(const BasicBlock *blk, VARIABLE tmp, size_t def_idx, size_t use_idx) {
+    if (count_temp_uses(blk, tmp, def_idx) != 1) return false;
+    const OPERATION *def = &blk->ir.data[def_idx];
+    // Vérifie que les registres lus par `def` n'ont pas été modifiés entre `def_idx` et `use_idx`
+    return is_var_unmodified(&blk->ir, def->in0, (int)def_idx, (int)use_idx) &&
+           is_var_unmodified(&blk->ir, def->in1, (int)def_idx, (int)use_idx);
+}
+
+// Affiche une variable ou déplie récursivement son expression si c'est un temporaire pliable
+static void print_c_expr(VARIABLE v, const BasicBlock *blk, size_t cur_idx,
+                         ARCH_LIFT_INFO arch, bool fold_temps) {
+    if (fold_temps && v.space == SPACE_TEMP) {
+        int def_idx = find_last_def(&blk->ir, v, (int)cur_idx);
+        if (def_idx >= 0 && can_fold_temp(blk, v, (size_t)def_idx, cur_idx)) {
+            const OPERATION *def = &blk->ir.data[def_idx];
+            if (def->op == UOP_LOAD) {
+                printf("*(uint%u_t *)", def->out.size * 8);
+                print_c_expr(def->in0, blk, (size_t)def_idx, arch, fold_temps);
+                return;
+            }
+            const char *sym = (def->op == UOP_ADD) ? "+" : (def->op == UOP_SUB) ? "-" :
+                              (def->op == UOP_MUL) ? "*" : (def->op == UOP_DIV) ? "/" :
+                              (def->op == UOP_AND) ? "&" : (def->op == UOP_OR)  ? "|" :
+                              (def->op == UOP_XOR) ? "^" : (def->op == UOP_SHL) ? "<<" :
+                              (def->op == UOP_SHR) ? ">>" : NULL;
+            if (sym) {
+                printf("(");
+                print_c_expr(def->in0, blk, (size_t)def_idx, arch, fold_temps);
+                printf(" %s ", sym);
+                print_c_expr(def->in1, blk, (size_t)def_idx, arch, fold_temps);
+                printf(")");
+                return;
+            }
+        }
+    }
+    print_c_var(v, arch);
+}
+
+bool fold_temps = true;
+
+static void print_c_block_replied(const BasicBlock *blk, int indent, ARCH_LIFT_INFO arch,
+            const SymbolVec *syms, uint16_t sec_idx) {
+    for (size_t i = 0; i < blk->ir.count; i++) {
+        const OPERATION *op = &blk->ir.data[i];
+        if (op->op == UOP_NOP || op->op == UOP_CBRANCH) continue;
+
+        // 1. Toujours ignorer le temporaire de comparaison déjà extrait dans le 'if' ou le 'while'
+        if (op->out.space == SPACE_TEMP && op->out.data == 250) continue;
+
+        // 2. Si le mode replié est actif, masquer les temporaires intermédiaires utilisés une seule fois
+        if (fold_temps && op->out.space == SPACE_TEMP) {
+            for (size_t j = i + 1; j < blk->ir.count; j++) {
+                if (blk->ir.data[j].op == UOP_NOP) continue;
+                if (same_var(blk->ir.data[j].in0, op->out) || same_var(blk->ir.data[j].in1, op->out)) {
+                    if (can_fold_temp(blk, op->out, i, j)) goto next_op;
+                    break;
+                }
+            }
+        }
+
+        // Détection universelle du motif CALL : sp -= ptr_size; *(sp) = ret_addr; JMP target
+        if (op->op == UOP_SUB && i + 2 < blk->ir.count &&
+            blk->ir.data[i + 1].op == UOP_STORE &&
+            blk->ir.data[i + 2].op == UOP_JMP) {
+            const OPERATION *jmp_op = &blk->ir.data[i + 2];
+            print_indent(indent);
+
+            if (jmp_op->in0.space == SPACE_CONST) {
+                const char *callee = find_symbol_name(syms, sec_idx, jmp_op->in0.data);
+                if (callee) printf("%s();\n", callee);
+                else        printf("sub_%04llx();\n", (unsigned long long)jmp_op->in0.data);
+            } else {
+                // Appel indirect via registre ou pointeur (ex: call rax / jsr (a0))
+                printf("((void (*)(void))");
+                print_c_expr(jmp_op->in0, blk, i + 2, arch, fold_temps);
+                printf(")();\n");
+            }
+            i += 2;
+            continue;
+        }
+        
+        // 3. Détection universelle du motif RET : LOAD(sp); sp += ptr_size; JMP temp
+        if (op->op == UOP_LOAD && i + 2 < blk->ir.count &&
+            blk->ir.data[i + 1].op == UOP_ADD &&
+            blk->ir.data[i + 2].op == UOP_JMP &&
+            blk->ir.data[i + 2].in0.space == SPACE_TEMP) {
+            print_indent(indent);
+            const char *ret_reg = (arch.reg_base == REG_RAX) ? "eax" : REG_NAMES[arch.reg_base];
+            printf("return %s;\n", ret_reg);
+            i += 2;
+            continue;
+        }
+
+        // 4. Simplification idiomatique : eax = XOR(eax, eax) -> eax = 0;
+        if (op->op == UOP_XOR && same_var(op->in0, op->in1)) {
+            print_indent(indent);
+            print_c_var(op->out, arch);
+            printf(" = 0;\n");
+            continue;
+        }
+
+        print_indent(indent);
+        switch (op->op) {
+            case UOP_COPY:
+                print_c_var(op->out, arch); printf(" = ");
+                print_c_expr(op->in0, blk, i, arch, fold_temps); printf(";\n");
+                break;
+            case UOP_LOAD:
+                print_c_var(op->out, arch); printf(" = *(uint%u_t *)", op->out.size * 8);
+                print_c_expr(op->in0, blk, i, arch, fold_temps); printf(";\n");
+                break;
+            case UOP_STORE:
+                printf("*(uint%u_t *)", op->in1.size * 8);
+                print_c_expr(op->in0, blk, i, arch, fold_temps);
+                printf(" = ");
+                print_c_expr(op->in1, blk, i, arch, fold_temps);
+                printf(";\n");
+                break;
+            case UOP_ADD: case UOP_SUB: case UOP_MUL: case UOP_DIV:
+            case UOP_AND: case UOP_OR:  case UOP_XOR: case UOP_SHL: case UOP_SHR: {
+                const char *sym = (op->op == UOP_ADD) ? "+" : (op->op == UOP_SUB) ? "-" :
+                                  (op->op == UOP_MUL) ? "*" : (op->op == UOP_DIV) ? "/" :
+                                  (op->op == UOP_AND) ? "&" : (op->op == UOP_OR)  ? "|" :
+                                  (op->op == UOP_XOR) ? "^" : (op->op == UOP_SHL) ? "<<" : ">>";
+                print_c_var(op->out, arch); printf(" = ");
+                print_c_expr(op->in0, blk, i, arch, fold_temps);
+                printf(" %s ", sym);
+                print_c_expr(op->in1, blk, i, arch, fold_temps);
+                printf(";\n");
+                break;
+            }
+            case UOP_JMP:
+                // Ignorer le JMP s'il est la dernière instruction du bloc (déjà structuré par l'AST)
+                if (i + 1 < blk->ir.count && op->in0.space == SPACE_CONST) {
+                    printf("goto loc_%04llx;\n", (unsigned long long)op->in0.data);
+                }
+                break;
+            default:
+                break;
+        }
+        next_op:;
+    }
+}
+
+
+// Affiche les instructions d'un BasicBlock en C (en ignorant les NOP et la plomberie de saut/ret)
+// Affiche les instructions d'un BasicBlock en C (en ignorant les NOP et la plomberie de saut/ret)
+static void print_c_block(const BasicBlock *blk, int indent, ARCH_LIFT_INFO arch) {
+    for (size_t i = 0; i < blk->ir.count; i++) {
+        const OPERATION *op = &blk->ir.data[i];
+        if (op->op == UOP_NOP || op->op == UOP_CBRANCH) continue;
+
+        // Ignorer la comparaison de condition déjà extraite dans le 'if' ou le 'while'
+        if (op->out.space == SPACE_TEMP && op->out.data == 250) continue;
+
+        // Détection universelle du motif RET : LOAD(sp); sp += ptr_size; JMP temp
+        if (op->op == UOP_LOAD && i + 2 < blk->ir.count &&
+            blk->ir.data[i + 1].op == UOP_ADD &&
+            blk->ir.data[i + 2].op == UOP_JMP &&
+            blk->ir.data[i + 2].in0.space == SPACE_TEMP) {
+            print_indent(indent);
+            const char *ret_reg = (arch.reg_base == REG_RAX) ? "eax" : REG_NAMES[arch.reg_base];
+            printf("return %s;\n", ret_reg);
+            i += 2;
+            continue;
+        }
+
+        // Simplification idiomatique : eax = XOR(eax, eax) -> eax = 0;
+        if (op->op == UOP_XOR && same_var(op->in0, op->in1)) {
+            print_indent(indent);
+            print_c_var(op->out, arch);
+            printf(" = 0;\n");
+            continue;
+        }
+
+        print_indent(indent);
+        switch (op->op) {
+            case UOP_COPY:
+                print_c_var(op->out, arch); printf(" = "); print_c_var(op->in0, arch); printf(";\n");
+                break;
+            case UOP_LOAD:
+                print_c_var(op->out, arch); printf(" = *(uint%u_t *)", op->out.size * 8);
+                print_c_var(op->in0, arch); printf(";\n");
+                break;
+            case UOP_STORE:
+                printf("*(uint%u_t *)", op->in1.size * 8); print_c_var(op->in0, arch);
+                printf(" = "); print_c_var(op->in1, arch); printf(";\n");
+                break;
+            case UOP_ADD: case UOP_SUB: case UOP_MUL: case UOP_DIV:
+            case UOP_AND: case UOP_OR:  case UOP_XOR: case UOP_SHL: case UOP_SHR: {
+                const char *sym = (op->op == UOP_ADD) ? "+" : (op->op == UOP_SUB) ? "-" :
+                                  (op->op == UOP_MUL) ? "*" : (op->op == UOP_DIV) ? "/" :
+                                  (op->op == UOP_AND) ? "&" : (op->op == UOP_OR)  ? "|" :
+                                  (op->op == UOP_XOR) ? "^" : (op->op == UOP_SHL) ? "<<" : ">>";
+                print_c_var(op->out, arch); printf(" = ");
+                print_c_var(op->in0, arch); printf(" %s ", sym); print_c_var(op->in1, arch);
+                printf(";\n");
+                break;
+            }
+            case UOP_JMP:
+                if (op->in0.space == SPACE_CONST) {
+                    printf("goto loc_%04llx;\n", (unsigned long long)op->in0.data);
+                }
+                break;
+            default:
+                break;
+        }
+    }
+}
+
+// Parcours récursif de l'AST structuré (Region)
+// Parcours récursif de l'AST structuré (Region)
+void print_c_ast(const BlockList *blocks, const Region *reg, ARCH_LIFT_INFO arch, int indent,
+                const SymbolVec *syms, uint16_t sec_idx) {
+    if (!reg) return;
+
+    switch (reg->type) {
+        case REG_BLOCK:
+            if (reg->block_idx >= 0 && reg->block_idx < (int)blocks->count) {
+                print_c_block_replied(&blocks->data[reg->block_idx], indent, arch,syms,sec_idx);
+            }
+            break;
+
+        case REG_SEQ:
+            print_c_ast(blocks, reg->left, arch, indent,syms,sec_idx);
+            print_c_ast(blocks, reg->right, arch, indent,syms,sec_idx);
+            break;
+
+        case REG_IF:
+            print_indent(indent);
+            printf("if (");
+            print_c_cond(reg->cond_op, reg->negate_cond,arch);
+            printf(") {\n");
+            print_c_ast(blocks, reg->left, arch, indent + 1,syms,sec_idx);
+            print_indent(indent);
+            if (reg->right) {
+                printf("} else {\n");
+                print_c_ast(blocks, reg->right, arch, indent + 1,syms,sec_idx);
+                print_indent(indent);
+            }
+            printf("}\n");
+            break;
+
+        case REG_DO_WHILE:
+            print_indent(indent);
+            printf("do {\n");
+            print_c_ast(blocks, reg->left, arch, indent + 1,syms,sec_idx);
+            print_indent(indent);
+            printf("} while (");
+            print_c_cond(reg->cond_op, reg->negate_cond,arch);
+            printf(");\n");
+            break;
+
+        case REG_WHILE:
+            print_indent(indent);
+            printf("while (");
+            print_c_cond(reg->cond_op, reg->negate_cond,arch);
+            printf(") {\n");
+            print_c_ast(blocks, reg->left, arch, indent + 1,syms,sec_idx);
+            print_indent(indent);
+            printf("}\n");
+            break;
+    }
+}
+
+static void free_region(Region *reg) {
+    if (!reg) return;
+    free_region(reg->left);
+    free_region(reg->right);
+    free(reg);
+}
+
+static void free_cfg(BlockList *cfg) {
+    if (!cfg) return;
+    for (size_t i = 0; i < cfg->count; i++) {
+        vec_free(&cfg->data[i].ir);
+    }
+    vec_free(cfg);
+}
+
+void print_section_disasmV2(const LECTURE_HEAD *head, const uint8_t *sec_bytes, const SECTION *section, uint16_t sec_idx,
+                            const RelocVec *tr, const InstructionVec *ivec, const SymbolVec *syms,
+                            const INSTRUCTION_DEF *lexicon) {
+    (void)sec_bytes;
+    (void)tr;
+    AddrVec labels = {0};
+    collect_labels(ivec, section, sec_idx, syms, &labels);
+
+    size_t cur_fn_start = section->depart;
+    const char *cur_fn_name = NULL;
+
+    for (size_t i = section->depart; i <= ivec->count; i++) {
+        bool is_end = (i == ivec->count) || (i > section->depart && ivec->data[i].address == 0);
+        const char *raw_sym = (!is_end) ? find_symbol_name(syms, sec_idx, ivec->data[i].address) : NULL;
+
+        // Un symbole démarre une nouvelle fonction uniquement s'il n'est pas un label interne ni une donnée locale
+        bool is_new_func = false;
+        if (raw_sym != NULL) {
+       
+                                  bool is_local_label = (*raw_sym == '.') ||
+                      has_label(&labels, ivec->data[i].address) ||
+                      (strncmp(raw_sym, "local_", 6) == 0) ||
+                      (strncmp(raw_sym, "_loop", 5) == 0) ||
+                      (strncmp(raw_sym, "_skip", 5) == 0);
+            if (!is_local_label || i == section->depart) {
+                is_new_func = true;
+            }
+        }
+
+        // Si on arrive à la fin de la section OU au début d'une nouvelle fonction,
+        // on décompile la fonction précédente !
+        if ((is_end || is_new_func) && cur_fn_name != NULL && i > cur_fn_start) {
+            BlockList cfg = build_cfg(&ivec->data[cur_fn_start], i - cur_fn_start, lexicon, head->ali);
+            for (size_t b = 0; b < cfg.count; b++) {
+                simplify_flags(&cfg.data[b].ir);
+            }
+            bool *visited = calloc(cfg.count, sizeof(bool));
+            Region *ast = structure_cfg(&cfg, 0, -1, visited);
+            free(visited);
+
+            printf("\n// --- Decompiled C: %s ---\n", cur_fn_name);
+            if (head->ali.reg_base == REG_RAX) {
+                printf("int32_t %s(int32_t ecx, int32_t edx) {\n", cur_fn_name);
+            } else if (head->ali.reg_base == REG_D0) {
+                printf("int32_t %s(void) {\n", cur_fn_name);
+            } else {
+                printf("void %s(void) {\n", cur_fn_name);
+            }
+            print_c_ast(&cfg, ast, head->ali, 1, syms, sec_idx);
+            printf("}\n");
+
+            free_region(ast);
+            free_cfg(&cfg);
+        }
+
+        if (is_end) break;
+
+        const INSTRUCTION *ins = &ivec->data[i];
+
+        // 1. En-tête de fonction si nouveau point d'entrée (ou nom par défaut au début d'un .bin brut)
+        if (is_new_func || (i == section->depart && cur_fn_name == NULL)) {
+            cur_fn_start = i;
+            cur_fn_name  = raw_sym ? raw_sym : "entry";
+            printf("\n; =============== SUBROUTINE: %s ===============\n", cur_fn_name);
+            printf("%s:\n", cur_fn_name);
+        }
+        // 2. Sinon label local si un saut (ou symbole interne) pointe ici
+        else if (has_label(&labels, ins->address) || raw_sym != NULL) {
+            if (raw_sym) printf("%s:\n", raw_sym);
+            else         printf("loc_%04llx:\n", (unsigned long long)ins->address);
+        }
+    }
+
+    vec_free(&labels);
+}
+
 
 void print_section_disasm(const LECTURE_HEAD *head, const uint8_t *sec_bytes, const SECTION *section, uint16_t sec_idx,
                           const RelocVec *tr, const InstructionVec *ivec, const SymbolVec *syms,
@@ -3080,8 +4300,9 @@ const char *arch_name(ArchType a) {
 
 int main(void) {
     
-    FILE *f = fopen("test_opcodes.obj", "rb");
-    if (!f) return 1;
+    FILE *f = fopen("main68k.o", "rb");
+    if (!f){ printf("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!MAUVAIS NOM!!!!!!!!!!!!!!!!!!!!!!!!"); return 1;
+                    }
 
     fseek(f, 0, SEEK_END);
     size_t fsize = ftell(f);
@@ -3161,7 +4382,7 @@ int main(void) {
                 decode_next(&head, &vec);
             }
             // Affichage immédiat de cette section avec ses fonctions et labels
-            print_section_disasm(&head,code, &sections.data[i], (uint16_t)i,&table_de_rellocation, &vec, &symbols, lex);
+            print_section_disasmV2(&head,code, &sections.data[i], (uint16_t)i,&table_de_rellocation, &vec, &symbols, lex);
             run_emulator(head,buf + sections.data[i].position,sections.data[i].size,false);
            
         
