@@ -8,672 +8,8 @@
 #include <string.h>
 #include <ctype.h>
 
-/* =========================================================================
- * A. VECTEUR
- * ========================================================================= */
+#include "decomp_dream.h"
 
-
-
-
-
-
-
- /* =========================================================================
- * A. VECTEUR
- * ========================================================================= */
-
- // Déclare un type de vecteur pour n'importe quelle struct T
-#define VEC_DEF(Type, VecName) \
-    typedef struct {           \
-        Type  *data;           \
-        size_t count;          \
-        size_t capacity;       \
-    } VecName
-
-// Ajoute un élément (alloue/double la capacité automatiquement)
-#define vec_push(v, item) do {                                                \
-    if ((v)->count >= (v)->capacity) {                                        \
-        (v)->capacity = (v)->capacity ? (v)->capacity * 2 : 32;               \
-        (v)->data = realloc((v)->data, (v)->capacity * sizeof(*(v)->data));   \
-    }                                                                         \
-    (v)->data[(v)->count++] = (item);                                         \
-} while (0)
-
-// Libère la mémoire
-#define vec_free(v) do { \
-    free((v)->data);     \
-    (v)->data = NULL;    \
-    (v)->count = 0;      \
-    (v)->capacity = 0;   \
-} while (0)
-
-enum {
-    MAX_OPERANDS = 4,
-    OP_DST       = 0,
-    OP_SRC       = 1
-};
-
-/* =========================================================================
- * A0. REGISTRE
- * ========================================================================= */
-
- const char *REG_NAMES[] = {
-    "",
-    "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
-    "r8",  "r9",  "r10", "r11", "r12", "r13", "r14", "r15",
-    "eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi",
-    "r8d", "r9d", "r10d", "r11d", "r12d", "r13d", "r14d", "r15d",
-    "rip",
-    // --- Motorola 68000 (les 18 registres) ---
-    "d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7",
-    "a0", "a1", "a2", "a3", "a4", "a5", "a6", "sp",
-    "pc", "sr",
-    // --- MOS 6502 ---
-    "X", "Y", "A",
-    // --- Arduino AVR (r0..r31 + sp) ---
-    "r0",  "r1",  "r2",  "r3",  "r4",  "r5",  "r6",  "r7",
-    "r8",  "r9",  "r10", "r11", "r12", "r13", "r14", "r15",
-    "r16", "r17", "r18", "r19", "r20", "r21", "r22", "r23",
-    "r24", "r25", "r26", "r27", "r28", "r29", "r30", "r31",
-    "sp",
-    // --- Drapeaux universels ---
-    "Z", "N", "C", "V",
-    "BOOM"
-};
-
-typedef enum {
-    REG_NONE = 0,
-    // --- INTEL x86-64 ---
-    REG_RAX, REG_RCX, REG_RDX, REG_RBX, REG_RSP, REG_RBP, REG_RSI, REG_RDI,
-    REG_R8,  REG_R9,  REG_R10, REG_R11, REG_R12, REG_R13, REG_R14, REG_R15,
-    REG_EAX, REG_ECX, REG_EDX, REG_EBX, REG_ESP, REG_EBP, REG_ESI, REG_EDI,
-    REG_R8D, REG_R9D, REG_R10D, REG_R11D, REG_R12D, REG_R13D, REG_R14D, REG_R15D,
-    REG_RIP, 
-    // --- MOTOROLA 68000 ---
-    REG_D0, REG_D1, REG_D2, REG_D3, REG_D4, REG_D5, REG_D6, REG_D7,
-    REG_A0, REG_A1, REG_A2, REG_A3, REG_A4, REG_A5, REG_A6, REG_A7,
-    REG_M68K_PC, REG_SR, 
-    // --- MOS 6502 ---
-    REG_6502_X, REG_6502_Y, REG_6502_A,
-    // --- Arduino AVR ---
-    REG_AVR_R0,  REG_AVR_R1,  REG_AVR_R2,  REG_AVR_R3,  REG_AVR_R4,  REG_AVR_R5,  REG_AVR_R6,  REG_AVR_R7,
-    REG_AVR_R8,  REG_AVR_R9,  REG_AVR_R10, REG_AVR_R11, REG_AVR_R12, REG_AVR_R13, REG_AVR_R14, REG_AVR_R15,
-    REG_AVR_R16, REG_AVR_R17, REG_AVR_R18, REG_AVR_R19, REG_AVR_R20, REG_AVR_R21, REG_AVR_R22, REG_AVR_R23,
-    REG_AVR_R24, REG_AVR_R25, REG_AVR_R26, REG_AVR_R27, REG_AVR_R28, REG_AVR_R29, REG_AVR_R30, REG_AVR_R31,
-    REG_AVR_SP,
-    // --- Drapeaux universels ---
-    REG_FLAG_Z, REG_FLAG_N, REG_FLAG_C, REG_FLAG_V, 
-    REG_COUNT
-} RegID;
-
-/* =========================================================================
- * A0. EMULATEUR
- * ========================================================================= */
-
- typedef enum { SPACE_CONST, SPACE_REG, SPACE_RAM, SPACE_TEMP } SpaceType;
-
-typedef struct {
-    uint8_t  space;   // CONST, REG, RAM ou TEMP
-    uint8_t  size;    // 1, 2, 4 ou 8 octets
-    uint64_t data;  // Valeur immédiate (CONST), index registre (REG), ou adresse (RAM)
-} VARIABLE;
-
-typedef enum {
-    // =========================================================================
-    // 1. MICRO-OPÉRATIONS ATOMIQUES (Exécutées directement par la VM)
-    // =========================================================================
-    UOP_NOP = 0, // Ne rien faire
-
-    // --- Transfert & Mémoire ---
-    UOP_COPY,    // out = in0
-    UOP_LOAD,    // out = RAM[in0]
-    UOP_STORE,   // RAM[in0] = in1
-
-    // --- Arithmétique ---
-    UOP_ADD,     // out = in0 + in1
-    UOP_SUB,     // out = in0 - in1
-    UOP_MUL,     // out = in0 * in1
-    UOP_DIV,     // out = in0 / in1 (non signé)
-    UOP_SDIV,    // out = (int64_t)in0 / (int64_t)in1 (signé)
-    UOP_REM,     // out = in0 % in1 (non signé)
-    UOP_SREM,    // out = (int64_t)in0 % (int64_t)in1 (signé)
-
-    // --- Logique & Décalages ---
-    UOP_AND,     // out = in0 & in1
-    UOP_OR,      // out = in0 | in1
-    UOP_XOR,     // out = in0 ^ in1
-    UOP_SHL,     // out = in0 << in1
-    UOP_SHR,     // out = in0 >> in1 (logique)
-    UOP_SAR,     // out = (int64_t)in0 >> in1 (arithmétique, conserve le signe)
-
-    // --- Comparaison & Drapeaux ---
-    UOP_EQ,      // out = (in0 == in1)
-    UOP_LT,      // out = (in0 < in1) (non signé -> Carry)
-    UOP_SLT,     // out = ((int64_t)in0 < (int64_t)in1) (signé -> Negative)
-
-    // --- Contrôle de flux ---
-    UOP_JMP,     // pc = in0; return;
-    UOP_CBRANCH, // if (in0 != 0) { pc = in1; return; }
-    UOP_SCARRY,  // out = overflow signé de (in0 + in1) -> Flag V
-    UOP_SBORROW, // out = overflow signé de (in0 - in1) -> Flag V
-
-    // --- reconstruit les comparaisons directes ---
-    UOP_NEQ,     // out = (in0 != in1)
-    UOP_SLTE,    // out = ((int64_t)in0 <= (int64_t)in1)
-    UOP_SGT,     // out = ((int64_t)in0 > (int64_t)in1)
-    UOP_SGE,     // out = ((int64_t)in0 >= (int64_t)in1)
-
-    // =========================================================================
-    // 2. OPCODES COMPOSITES DE LEXIQUE (Dépliés par le Lifter en UOP atomiques)
-    // =========================================================================
-    UOP_LEA,     // Calcul d'adresse effective sans déréférencer la mémoire
-    UOP_CMP,     // Soustraction sans écriture du résultat (met à jour Z, N, C)
-    UOP_TEST,    // Comparaison à 0 (met à jour Z, N)
-
-    // --- Pile & Sous-routines ---
-    UOP_PUSH,    // SP -= size; RAM[SP] = in0
-    UOP_POP,     // out = RAM[SP]; SP += size
-    UOP_CALL,    // Push return_addr; JMP in0
-    UOP_RET,     // Pop return_addr; JMP return_addr
-
-    // --- Branchements conditionnels matériels (lus depuis les flags Z, N, C) ---
-    UOP_JE,      // Saut si Z == 1 (beq / je)
-    UOP_JNE,     // Saut si Z == 0 (bne / jne)
-    UOP_JL,      // Saut si signé < (blt / jl)
-    UOP_JGE,     // Saut si signé >= (bge / jge)
-    UOP_JG,      // Saut si signé > (bgt / jg)
-    UOP_JLE,     // Saut si signé <= (ble / jle)
-
-    // --- Spécificités matérielles (68000 / x86 / 6502) ---
-    UOP_SWAP,    // Échange mots haut/bas (swap 68000)
-    UOP_EXT,     // Extension de signe (ext.w / ext.l / cbw / cwde)
-    UOP_DBRA,    // Décrémente compteur et saute si != -1 (dbra 68000)
-    UOP_TRAP,    // Interruption logicielle / exception CPU (brk, int, trap)
-    UOP_DB       // Donnée brute non décodée (fallback)
-} MicroOpCode;
-
-// =========================================================================
-// OPERATION D'UN META PROCESSEUR
-// =========================================================================
-
-typedef struct {
-    uint8_t op;
-    VARIABLE out;      // Destination
-    VARIABLE in0;      // Source A
-    VARIABLE in1;      // Source B
-} OPERATION;
-VEC_DEF(OPERATION, Instructions);
-
-static inline VARIABLE var_const(uint8_t size, uint64_t val) {
-    return (VARIABLE){ .space = SPACE_CONST, .size = size, .data = val };
-}
-
-#define VM_FLAG_SLOT 36
-static inline VARIABLE var_reg(uint8_t size, uint16_t reg_id) {
-    uint16_t slot = reg_id;
-    uint8_t  actual_size = size;
-
-    if (reg_id >= REG_EAX && reg_id <= REG_R15D) {
-        slot = reg_id - REG_EAX;
-        actual_size = 4;
-    } else if (reg_id >= REG_RAX && reg_id <= REG_RIP) {
-        slot = reg_id - REG_RAX;
-    } else if (reg_id >= REG_D0 && reg_id <= REG_SR) {
-        slot = reg_id - REG_D0;
-    } else if (reg_id >= REG_6502_X && reg_id <= REG_6502_A) {
-        slot = reg_id - REG_6502_X;
-    } else if (reg_id >= REG_AVR_R0 && reg_id <= REG_AVR_SP) {
-        slot = reg_id - REG_AVR_R0;        // AVR -> slots 0..32
-    } else if (reg_id >= REG_FLAG_Z && reg_id <= REG_FLAG_V) {
-    slot = VM_FLAG_SLOT + (reg_id - REG_FLAG_Z);
-}
-
-    return (VARIABLE){ .space = SPACE_REG, .size = actual_size, .data = slot * 8 };
-}
-
-static inline VARIABLE var_temp(uint8_t size, uint16_t temp_id) {
-    return (VARIABLE){ .space = SPACE_TEMP, .size = size, .data = temp_id * 8 };
-}
-
-static inline void emit_op(Instructions *ir, uint8_t op, VARIABLE out, VARIABLE in0, VARIABLE in1) {
-    vec_push(ir, ((OPERATION){ .op = op, .out = out, .in0 = in0, .in1 = in1 }));
-}
-
-// Helper pour obtenir le bit de signe selon la taille en octets (1, 2, 4 ou 8)
-static inline uint64_t sign_bit(uint8_t size) {
-    return 1ULL << ((size * 8) - 1);
-}
-
-// Helper pour masquer la valeur à la bonne taille (8, 16, 32 ou 64 bits)
-static inline uint64_t mask_val(uint64_t val, uint8_t size) {
-    if (size >= 8) return val;
-    return val & ((1ULL << (size * 8)) - 1);
-}
-
-// SCARRY(a, b) : Overflow signé pour a + b (équivalent INT_SCARRY de Ghidra)
-static inline uint8_t eval_scarry(uint64_t a, uint64_t b, uint8_t size) {
-    uint64_t sbit = sign_bit(size);
-    uint64_t res  = a + b;
-    // Overflow si a et b ont le même signe, et que res a un signe opposé
-    return (((a ^ res) & (b ^ res)) & sbit) != 0 ? 1 : 0;
-}
-
-// SBORROW(a, b) : Overflow signé pour a - b (équivalent INT_SBORROW de Ghidra)
-static inline uint8_t eval_sborrow(uint64_t a, uint64_t b, uint8_t size) {
-    uint64_t sbit = sign_bit(size);
-    uint64_t res  = a - b;
-    // Overflow si a et b ont des signes opposés, et que res a un signe opposé à a
-    return (((a ^ b) & (a ^ res)) & sbit) != 0 ? 1 : 0;
-}
-
-// =========================================================================
-// IRQ
-// =========================================================================
-#define VM_USE_IRQ_AND_TIME
-#ifdef VM_USE_IRQ_AND_TIME
-#define NO_IRQ_ACTIVE 64 // Priorité la plus basse possible (exécution normale du code principal)
-
-typedef struct {
-    atomic_uint_fast64_t pending_mask; // Chaque bit actif représente une IRQ en attente
-    uint64_t vector_table[64];         // Table de correspondance : ligne IRQ -> adresse vecteur
-} IRQ_CONTROLLER;
-
-void vm_raise_irq(IRQ_CONTROLLER *ctrl, uint8_t irq_line) {
-    if (irq_line >= 64) return;
-    uint64_t bit = (1ULL << irq_line);
-    
-    // Lève le bit atomiquement (1 seule instruction CPU : LOCK BTS ou LOCK OR sur x86)
-    atomic_fetch_or_explicit(&ctrl->pending_mask, bit, memory_order_release);
-}
-
-bool vm_take_highest_priority_irq(IRQ_CONTROLLER *ctrl, uint64_t *out_vector) {
-    uint64_t mask = atomic_load_explicit(&ctrl->pending_mask, memory_order_acquire);
-
-    while (mask != 0) {
-        // Trouve l'index du bit à 1 le plus bas (0 = plus haute priorité) en O(1)
-        int highest_irq = __builtin_ctzll(mask);
-        uint64_t bit = (1ULL << highest_irq);
-
-        // Acquitter atomiquement uniquement ce bit précis
-        if (atomic_compare_exchange_weak_explicit(
-                &ctrl->pending_mask, &mask, mask & ~bit,
-                memory_order_acquire, memory_order_relaxed)) {
-            
-            *out_vector = ctrl->vector_table[highest_irq];
-            return true;
-        }
-        // Si un autre thread a ajouté une IRQ plus prioritaire entre-temps, 'mask' est mis à jour et on reboucle
-    }
-    return false;
-}
-
-typedef struct {
-    atomic_uint_fast64_t pending_mask;
-    uint64_t vector_table[64];  // <-- Taille [64] explicite
-    uint8_t  current_prio;
-    uint8_t  prio_stack[64];    // <-- Taille [64] explicite (max 64 niveaux d'imbrication)
-    uint8_t  stack_depth;
-} NVIC_CONTROLLER;
-
-bool vm_try_enter_nested_irq(NVIC_CONTROLLER *ctrl, uint64_t *out_vector) {
-    uint64_t mask = atomic_load_explicit(&ctrl->pending_mask, memory_order_acquire);
-
-    while (mask != 0) {
-        int highest_irq = __builtin_ctzll(mask);
-
-        // RÈGLE D'IMBRICATION : Si l'IRQ en attente n'est pas STRICTEMENT plus prioritaire
-        // que celle en cours (index plus petit), elle reste en attente !
-        if (highest_irq >= ctrl->current_prio) {
-            return false;
-        }
-
-        uint64_t bit = (1ULL << highest_irq);
-        if (atomic_compare_exchange_weak_explicit(
-                &ctrl->pending_mask, &mask, mask & ~bit,
-                memory_order_acquire, memory_order_relaxed)) {
-            
-            // Sauvegarder l'ancienne priorité et passer au nouveau niveau
-            ctrl->prio_stack[ctrl->stack_depth++] = ctrl->current_prio;
-            ctrl->current_prio = (uint8_t)highest_irq;
-
-            *out_vector = ctrl->vector_table[highest_irq];
-            return true;
-        }
-    }
-    return false;
-}
-
-void vm_exit_irq(NVIC_CONTROLLER *ctrl) {
-    if (ctrl->stack_depth > 0) {
-        ctrl->current_prio = ctrl->prio_stack[--ctrl->stack_depth];
-    } else {
-        ctrl->current_prio = NO_IRQ_ACTIVE; // Retour au programme principal
-    }
-}
-
-// =========================================================================
-// TIME
-// =========================================================================
-
-#include "os_thread.h"
-
-typedef struct {
-    // ... vos champs existants (regs, ram, pc, halted...)
-    NVIC_CONTROLLER nvic;
-    bool sleeping;           // Mis à true par l'instruction HLT/WFI
-    
-    // Uniquement utilisés pendant le sommeil :
-    os_mutex_t sleep_mtx;
-    os_cond_t sleep_cnd;
-} QUARTZ;
-
-#endif
-// =========================================================================
-// PROCESSEUR
-// =========================================================================
-
-//Architecture processeur
-typedef struct {
-    uint8_t  ptr_size; // 4 (68000), 8 (x86_64), 2 (6502)
-    uint16_t sp_reg;   // REG_A7 (68000), REG_RSP (x86_64)
-    uint16_t reg_base; // REG_D0 (68000), REG_RAX (x86_64), REG_6502_X (6502)
-
-    uint16_t ret_reg;
-} ARCH_LIFT_INFO;
-
-//Virtual core
-typedef struct {
-    uint8_t  regs[40 * 8];     // Tous les registres + flags du CPU (D0..D7, A0..A7, SR ou A, X, Y, P)
-    uint8_t  temps[256];    // Registres temporaires d'une instruction
-    uint8_t *ram;           // Mémoire principale
-    size_t   ram_size;
-    uint64_t pc;            // Program Counter
-    bool     big_endian;    // true pour 68000, false pour 6502/x86
-    bool     halted;        // Halt process
-    
-#ifdef VM_USE_IRQ_AND_TIME
-    NVIC_CONTROLLER nvic;       // Contrôleur d'interruptions prioritaire et imbriqué
-    bool            sleeping;   // Mis à true par l'instruction HLT / WFI
-    os_mutex_t      sleep_mtx;  // Verrou pour l'attente conditionnelle (0 % CPU)
-    os_cond_t       sleep_cnd;  // Signal de réveil envoyé par vm_raise_irq()
-#endif
-
-} VIRTUAL_MACHINE;
-
-// =========================================================================
-// PROCESSEUR READ
-// =========================================================================
-
-static uint64_t vm_read(const VIRTUAL_MACHINE *vm, VARIABLE v) {
-    if (v.size == 0) return 0;
-    if (v.space == SPACE_CONST) return v.data;
-
-    const uint8_t *mem = (v.space == SPACE_REG)  ? vm->regs  :
-                         (v.space == SPACE_TEMP) ? vm->temps : vm->ram;
-    size_t max_len     = (v.space == SPACE_REG)  ? sizeof(vm->regs)  :
-                         (v.space == SPACE_TEMP) ? sizeof(vm->temps) : vm->ram_size;
-
-    if (v.data + v.size > max_len) return 0; // Sécurité anti-débordement
-
-    uint64_t val = 0;
-    for (uint8_t i = 0; i < v.size; i++) {
-        uint8_t b = mem[v.data + i];
-        val = vm->big_endian ? ((val << 8) | b) : (val | ((uint64_t)b << (i * 8)));
-    }
-    return val;
-}
-
-// =========================================================================
-// PROCESSEUR WRITE
-// =========================================================================
-
-static void vm_write(VIRTUAL_MACHINE *vm, VARIABLE v, uint64_t val) {
-    if (v.size == 0 || v.space == SPACE_CONST) return;
-
-    uint8_t *mem   = (v.space == SPACE_REG)  ? vm->regs  :
-                     (v.space == SPACE_TEMP) ? vm->temps : vm->ram;
-    size_t max_len = (v.space == SPACE_REG)  ? sizeof(vm->regs)  :
-                     (v.space == SPACE_TEMP) ? sizeof(vm->temps) : vm->ram_size;
-
-    if (v.data + v.size > max_len) return;
-
-    for (uint8_t i = 0; i < v.size; i++) {
-        uint8_t shift = vm->big_endian ? ((v.size - 1 - i) * 8) : (i * 8);
-        mem[v.data + i] = (uint8_t)((val >> shift) & 0xFF);
-    }
-}
-
-// =========================================================================
-// PROCESSEUR EXECUTE
-// =========================================================================
-
-void vm_exec_ir(VIRTUAL_MACHINE *vm, const Instructions *ir, uint8_t ins_size) {
-    memset(vm->temps, 0, sizeof(vm->temps));
-    vm->pc += ins_size; // Avance par défaut à l'instruction suivante
-
-    for (size_t i = 0; i < ir->count; i++) {
-        const OPERATION *op = &ir->data[i];
-        uint64_t a = vm_read(vm, op->in0);
-        uint64_t b = vm_read(vm, op->in1);
-
-        // Extension de signe propre pour UOP_SLT et UOP_SAR selon la largeur de in0 (1, 2, 4 ou 8 octets)
-        int64_t sa = (op->in0.size == 1) ? (int8_t)a  :
-                     (op->in0.size == 2) ? (int16_t)a :
-                     (op->in0.size == 4) ? (int32_t)a : (int64_t)a;
-        int64_t sb = (op->in1.size == 1) ? (int8_t)b  :
-                     (op->in1.size == 2) ? (int16_t)b :
-                     (op->in1.size == 4) ? (int32_t)b : (int64_t)b;
-
-        switch (op->op) {
-            case UOP_NOP:   break;
-            case UOP_COPY:  vm_write(vm, op->out, a); break;
-            case UOP_LOAD:  vm_write(vm, op->out, vm_read(vm, (VARIABLE){ SPACE_RAM, op->out.size, a })); break;
-            case UOP_STORE: vm_write(vm, (VARIABLE){ SPACE_RAM, op->in1.size, a }, b); break;
-
-            case UOP_ADD:   vm_write(vm, op->out, a + b); break;
-            case UOP_SUB:   vm_write(vm, op->out, a - b); break;
-            case UOP_MUL:   vm_write(vm, op->out, a * b); break;
-            case UOP_DIV:   if (b == 0) { vm->halted = true; return; } vm_write(vm, op->out, a / b); break;
-            case UOP_SDIV:  if (b == 0) { vm->halted = true; return; } vm_write(vm, op->out, (uint64_t)(sa / sb)); break;
-            case UOP_REM:   if (b == 0) { vm->halted = true; return; } vm_write(vm, op->out, a % b); break;
-            case UOP_SREM:  if (b == 0) { vm->halted = true; return; } vm_write(vm, op->out, (uint64_t)(sa % sb)); break;
-
-            case UOP_AND:   vm_write(vm, op->out, a & b); break;
-            case UOP_OR:    vm_write(vm, op->out, a | b); break;
-            case UOP_XOR:   vm_write(vm, op->out, a ^ b); break;
-            case UOP_SHL:   vm_write(vm, op->out, a << b); break;
-            case UOP_SHR:   vm_write(vm, op->out, a >> b); break;
-            case UOP_SAR:   vm_write(vm, op->out, (uint64_t)(sa >> b)); break;
-
-            case UOP_NEQ:   vm_write(vm, op->out, a != b  ? 1 : 0); break;
-            case UOP_SLTE:  vm_write(vm, op->out, sa <= sb ? 1 : 0); break;
-            case UOP_SGT:   vm_write(vm, op->out, sa > sb  ? 1 : 0); break;
-            case UOP_SGE:   vm_write(vm, op->out, sa >= sb ? 1 : 0); break;
-            case UOP_EQ:    vm_write(vm, op->out, a == b ? 1 : 0); break;
-            case UOP_LT:    vm_write(vm, op->out, a < b  ? 1 : 0); break;
-            case UOP_SLT:   vm_write(vm, op->out, sa < sb ? 1 : 0); break;
-            case UOP_SCARRY:  vm_write(vm, op->out, eval_scarry(a, b, op->in0.size)); break;
-            case UOP_SBORROW: vm_write(vm, op->out, eval_sborrow(a, b, op->in0.size)); break;
-
-            case UOP_JMP:     vm->pc = a; return;
-            case UOP_CBRANCH: if (a != 0) { vm->pc = b; return; } break;
-        }
-    }
-}
-
-// Lecture générique d'un Varnode (1, 2, 4 ou 8 octets)
-static uint64_t read_vn(VIRTUAL_MACHINE *vm, VARIABLE v) {
-    if (v.space == SPACE_CONST) return v.data;
-    uint8_t *buf = (v.space == SPACE_REG) ? vm->regs : (v.space == SPACE_TEMP) ? vm->temps : vm->ram;
-    uint64_t val = 0;
-    for (uint8_t i = 0; i < v.size; i++) {
-        uint8_t b = buf[v.data + i];
-        val = vm->big_endian ? ((val << 8) | b) : (val | ((uint64_t)b << (i * 8)));
-    }
-    return val;
-}
-
-// Écriture générique dans un Varnode
-static void write_vn(VIRTUAL_MACHINE *vm, VARIABLE v, uint64_t val) {
-    if (v.space == SPACE_CONST) return;
-    uint8_t *buf = (v.space == SPACE_REG) ? vm->regs : (v.space == SPACE_TEMP) ? vm->temps : vm->ram;
-    for (uint8_t i = 0; i < v.size; i++) {
-        uint8_t shift = vm->big_endian ? ((v.size - 1 - i) * 8) : (i * 8);
-        buf[v.data + i] = (uint8_t)((val >> shift) & 0xFF);
-    }
-}
-
-// Exécution d'une liste de micro-opérations (1 instruction CPU)
-void emu_step_uops(VIRTUAL_MACHINE *vm, const OPERATION *uops, size_t count) {
-    for (size_t i = 0; i < count; i++) {
-        const OPERATION *u = &uops[i];
-        uint64_t a = read_vn(vm, u->in0);
-        uint64_t b = read_vn(vm, u->in1);
-
-        switch (u->op) {
-            case UOP_COPY:    write_vn(vm, u->out, a); break;
-            case UOP_LOAD:    write_vn(vm, u->out, read_vn(vm, (VARIABLE){ SPACE_RAM, u->out.size, a })); break;
-            case UOP_STORE:   write_vn(vm, (VARIABLE){ SPACE_RAM, u->in1.size, a }, b); break;
-
-            case UOP_ADD:     write_vn(vm, u->out, a + b); break;
-            case UOP_SUB:     write_vn(vm, u->out, a - b); break;
-            case UOP_MUL:     write_vn(vm, u->out, a * b); break;
-            case UOP_AND:     write_vn(vm, u->out, a & b); break;
-            case UOP_OR:      write_vn(vm, u->out, a | b); break;
-            case UOP_XOR:     write_vn(vm, u->out, a ^ b); break;
-            case UOP_SHL:     write_vn(vm, u->out, a << b); break;
-            case UOP_SHR:     write_vn(vm, u->out, a >> b); break;
-
-            case UOP_EQ:      write_vn(vm, u->out, a == b); break;
-            case UOP_LT:      write_vn(vm, u->out, a < b); break;
-            case UOP_SLT:     write_vn(vm, u->out, (int64_t)a < (int64_t)b); break;
-
-            case UOP_JMP:     vm->pc = a; return;
-            case UOP_CBRANCH: if (b != 0) { vm->pc = a; return; } break;
-        }
-    }
-}
-
-/* =========================================================================
- * 1. ENUMS NUMÉRIQUES & STRUCTURES IR
- * ========================================================================= */
-
-typedef enum {
-    FMT_UNKNOWN = 0,
-    FMT_ELF,          // .o, .so ou exécutable Linux/BSD
-    FMT_PE,           // .exe, .dll, .sys Windows (en-tête MZ + PE\0\0)
-    FMT_COFF,         // .obj Windows (sans en-tête MZ)
-    FMT_AMIGA_HUNK,   // Exécutable ou objet AmigaOS (68000)
-    FMT_MACHO,        // Binaire macOS / iOS
-    FMT_IHEX,
-    FMT_RAW         
-} FileFormat;
-
-typedef enum {
-    ARCH_UNKNOWN = 0,
-    ARCH_X86,         // 32-bit x86
-    ARCH_X86_64,      // 64-bit x86_64
-    ARCH_M68K,        // Motorola 68000 / 68020+
-    ARCH_ARM64,
-    ARCH_6502,        // AArch64
-    ARCH_AVR
-} ArchType;
-
-typedef enum {
-    OP_NONE = 0, OP_DB, OP_NOP, OP_RET, OP_PUSH, OP_POP,
-    OP_MOV, OP_LEA, OP_ADD, OP_SUB, OP_AND, OP_OR, OP_XOR, OP_CMP, OP_TEST,
-    OP_CALL, OP_JMP, OP_JE, OP_JNE, OP_JG, OP_JLE, OP_JL, OP_JGE, OP_MOVSX, OP_MUL, OP_DIV,OP_SHL,OP_SAR, OP_TRAP
-} OpcodeID;
-
-typedef enum {
-    OPER_NONE = 0,
-    OPER_REG,
-    OPER_IMM,
-    OPER_ADDR,
-    OPER_MEM,
-    OPER_MEM_PREDEC,
-    OPER_MEM_POSTINC
-} OperandType;
-
-typedef enum {
-    ENC_NONE = 0,
-    ENC_MODRM_REG,      // Champ 'reg' de ModR/M
-    ENC_MODRM_RM,       // Champ 'r/m' de ModR/M
-    ENC_OP_REG,         // Registre dans les 3 bits bas de l'opcode (0x50+r, 0xB8+r)
-    ENC_IMM8,           // Immédiat signé 8 bits
-    ENC_IMM32,          // lit un int32_t (4 octets) même si is_64bit est vrai (pour 0xC7).
-    ENC_IMM32_64,       // Immédiat 32 bits ou 64 bits (selon REX.W)
-    ENC_REL8,           // Saut relatif 8 bits
-    ENC_REL32,          // Saut relatif 32 bits
-    ENC_OP_REG_VAR,      //comme ENC_OP_REG, mais passe is_64bit à x86_reg_id (pour 0xB8..0xBF, qui fait mov eax, imm32 sans REX.W et mov rax, imm64 avec REX.W). 
-    
-    ENC_M68K_EA_SRC, 
-    ENC_M68K_EA_DST,
-    ENC_M68K_DN,
-    ENC_M68K_AN,
-    ENC_M68K_AN_SRC,
-    ENC_M68K_IMM8_Q,
-    ENC_M68K_IMM8,   
-    ENC_M68K_IMM16,
-    ENC_M68K_IMM32,
-    ENC_M68K_MOVEQ,
-    ENC_M68K_REL,
-    ENC_M68K_REL16,
-    ENC_M68K_DN_SRC,
-    ENC_M68K_REGMASK,
-    ENC_M68K_SHIFT_IMM,
-    
-    ENC_6502_ABS,
-    ENC_6502_IND,
-    ENC_6502_REL,
-    ENC_6502_IMM,
-    ENC_6502_ZP,
-    ENC_6502_ZPX,
-    ENC_6502_ZPY,   
-    ENC_6502_ABSX,
-    ENC_6502_ABSY,
-    ENC_6502_A,
-    ENC_6502_X,
-    ENC_6502_Y,
-    ENC_6502_SR,
-    ENC_6502_C_0,
-    ENC_6502_C_1,
-    
-    ENC_AVR_REL12,
-    ENC_AVR_REL7,
-    ENC_AVR_RD16,
-    ENC_AVR_RD,
-    ENC_AVR_RR,
-    ENC_AVR_K8,
-    ENC_AVR_IO6,        
-    ENC_AVR_BIT3,
-    ENC_AVR_BIT3_INV,
-    ENC_AVR_IO5  
-} OperandEncoding;
-
-enum { SEC_NAME_LEN = 16 , SYM_NAME_LEN = 64, NAME_LEN = 16, INFO_LEN = 128};
-
-/* =========================================================================
- * B. STRUCTURES
- * ========================================================================= */
-
-// Architecture
- typedef struct {
-    FileFormat format;
-    ArchType   arch;
-    uint8_t    is_big_endian; // 0 = Little Endian, 1 = Big Endian
-    uint8_t    is_64bit;      // 0 = 32-bit, 1 = 64-bit
-} BinaryInfo;
-
-// Parametre
-typedef struct {
-    bool implicit;
-    uint8_t type;
-    uint8_t base;
-    uint8_t index;
-    uint8_t scale;
-    int64_t val;
-} OPERAND;
 
 static VARIABLE lift_operand(const OPERAND *op, uint8_t size, uint8_t ptr_size,
                              bool deref, bool is_jump_target,
@@ -953,6 +289,10 @@ const INSTRUCTION_DEF LEXICON_X86_64[] = {
     { 0xFF,   0xEB,   -1, UOP_JMP,  0, FL_NONE, { ENC_REL8,       ENC_NONE },      "jmp",    "Unconditional jump (short)" },
 
     // --- Sauts conditionnels courts (0x70..0x7F, rel8) ---
+    { 0xFF,   0x72,   -1, UOP_JB,   0, FL_NONE, { ENC_REL8,       ENC_NONE },      "jb",     "Jump if below (CF=1)" },
+    { 0xFF,   0x73,   -1, UOP_JAE,  0, FL_NONE, { ENC_REL8,       ENC_NONE },      "jae",    "Jump if above or equal (CF=0)" },
+    { 0xFF,   0x76,   -1, UOP_JBE,  0, FL_NONE, { ENC_REL8,       ENC_NONE },      "jbe",    "Jump if below or equal (CF=1 or ZF=1)" },
+    { 0xFF,   0x77,   -1, UOP_JA,   0, FL_NONE, { ENC_REL8,       ENC_NONE },      "ja",     "Jump if above (CF=0 and ZF=0)" },
     { 0xFF,   0x74,   -1, UOP_JE,   0, FL_NONE, { ENC_REL8,       ENC_NONE },      "je",     "Jump if equal (ZF=1)" },
     { 0xFF,   0x75,   -1, UOP_JNE,  0, FL_NONE, { ENC_REL8,       ENC_NONE },      "jne",    "Jump if not equal (ZF=0)" },
     { 0xFF,   0x7C,   -1, UOP_JL,   0, FL_NONE, { ENC_REL8,       ENC_NONE },      "jl",     "Jump if less (SF!=OF)" },
@@ -1020,12 +360,24 @@ const INSTRUCTION_DEF LEXICON_M68K[] = {
     { 0xF1C0, 0xC1C0, -1, UOP_MUL,  2, FL_ZNCV, { ENC_M68K_EA_SRC, ENC_M68K_DN },     "muls.w",  "Signed multiply" },
     { 0xF1C0, 0x81C0, -1, UOP_SDIV, 2, FL_ZNCV, { ENC_M68K_EA_SRC, ENC_M68K_DN },     "divs.w",  "Signed divide" },
 
+    // --- Correction CLR (OP_DST = EA_SRC, OP_SRC = NONE -> dst = 0) ---
+    { 0xFFC0, 0x4200, -1, UOP_COPY, 1, FL_ZN,   { ENC_M68K_EA_SRC, ENC_NONE },        "clr.b",   "Clear byte operand" },
+    { 0xFFC0, 0x4240, -1, UOP_COPY, 2, FL_ZN,   { ENC_M68K_EA_SRC, ENC_NONE },        "clr.w",   "Clear word operand" },
+    { 0xFFC0, 0x4280, -1, UOP_COPY, 4, FL_ZN,   { ENC_M68K_EA_SRC, ENC_NONE },        "clr.l",   "Clear longword operand" },
+
+    // --- Manquants fréquents 16 bits (.w) et 8 bits (.b) ---
+    { 0xF1C0, 0x9000, -1, UOP_SUB,  1, FL_ZNCV, { ENC_M68K_EA_SRC, ENC_M68K_DN },     "sub.b",   "Subtract byte from Dn" },
+    { 0xF1C0, 0x9040, -1, UOP_SUB,  2, FL_ZNCV, { ENC_M68K_EA_SRC, ENC_M68K_DN },     "sub.w",   "Subtract word from Dn" },
+    { 0xF1C0, 0xB000, -1, UOP_CMP,  1, FL_ZNCV, { ENC_M68K_EA_SRC, ENC_M68K_DN },     "cmp.b",   "Compare byte with Dn" },
+    { 0xF1C0, 0xB040, -1, UOP_CMP,  2, FL_ZNCV, { ENC_M68K_EA_SRC, ENC_M68K_DN },     "cmp.w",   "Compare word with Dn" },
+    { 0xFFC0, 0x0440, -1, UOP_SUB,  2, FL_ZNCV, { ENC_M68K_IMM16,  ENC_M68K_EA_SRC }, "subi.w",  "Subtract immediate word" },
+    { 0xFFC0, 0x0480, -1, UOP_SUB,  4, FL_ZNCV, { ENC_M68K_IMM32,  ENC_M68K_EA_SRC }, "subi.l",  "Subtract immediate longword" },
+    { 0xF1C0, 0x5040, -1, UOP_ADD,  2, FL_ZNCV, { ENC_M68K_IMM8_Q, ENC_M68K_EA_SRC }, "addq.w",  "Add quick (1..8) word to <ea>" },
+    { 0xF1C0, 0x5140, -1, UOP_SUB,  2, FL_ZNCV, { ENC_M68K_IMM8_Q, ENC_M68K_EA_SRC }, "subq.w",  "Subtract quick (1..8) word from <ea>" },
+    
     // --- Opérations rapides (ADDQ / SUBQ) & Test / Clear ---
     { 0xF1C0, 0x5080, -1, UOP_ADD,  4, FL_ZNCV, { ENC_M68K_IMM8_Q, ENC_M68K_EA_SRC }, "addq.l",  "Add quick (1..8) to <ea>" },
     { 0xF1C0, 0x5180, -1, UOP_SUB,  4, FL_ZNCV, { ENC_M68K_IMM8_Q, ENC_M68K_EA_SRC }, "subq.l",  "Subtract quick (1..8) from <ea>" },
-    { 0xFFC0, 0x4200, -1, UOP_XOR,  1, FL_ZN,   { ENC_M68K_EA_SRC, ENC_NONE },        "clr.b",   "Clear byte operand" },
-    { 0xFFC0, 0x4240, -1, UOP_XOR,  2, FL_ZN,   { ENC_M68K_EA_SRC, ENC_NONE },        "clr.w",   "Clear word operand" },
-    { 0xFFC0, 0x4280, -1, UOP_XOR,  4, FL_ZN,   { ENC_M68K_EA_SRC, ENC_NONE },        "clr.l",   "Clear longword operand" },
     { 0xFFC0, 0x4A00, -1, UOP_TEST, 1, FL_ZN,   { ENC_M68K_EA_SRC, ENC_NONE },        "tst.b",   "Test byte operand" },
     { 0xFFC0, 0x4A40, -1, UOP_TEST, 2, FL_ZN,   { ENC_M68K_EA_SRC, ENC_NONE },        "tst.w",   "Test word operand" },
     { 0xFFC0, 0x4A80, -1, UOP_TEST, 4, FL_ZN,   { ENC_M68K_EA_SRC, ENC_NONE },        "tst.l",   "Test longword operand (set flags)" },
@@ -1583,44 +935,6 @@ const ParamDecoder PARAM_DECODERS[] = {
     
 };
 
-// Vérifie si deux variables désignent le même registre ou temporaire
-static bool same_var(VARIABLE a, VARIABLE b) {
-    return a.space == b.space && a.data == b.data && a.size == b.size;
-}
-
-static bool is_flag_reg(VARIABLE v, uint32_t flag_id) {
-    return v.space == SPACE_REG && v.data == var_reg(1, flag_id).data;
-}
-
-static bool is_any_flag(VARIABLE v) {
-    return is_flag_reg(v, REG_FLAG_Z) || is_flag_reg(v, REG_FLAG_N) ||
-           is_flag_reg(v, REG_FLAG_V) || is_flag_reg(v, REG_FLAG_C);
-}
-
-static bool is_const_val(VARIABLE v, uint64_t val) {
-    return v.space == SPACE_CONST && v.data == val;
-}
-
-// Vérifie qu'un registre n'a pas été modifié entre idx_start et idx_end (exclus)
-static bool is_var_unmodified(const Instructions *ir, VARIABLE v, int idx_start, int idx_end) {
-    if (v.space == SPACE_CONST) return true;
-    for (int i = idx_start + 1; i < idx_end; i++) {
-        if (ir->data[i].op == UOP_NOP) continue;
-        if (same_var(ir->data[i].out, v)) return false;
-    }
-    return true;
-}
-
-// Trouve la dernière instruction (avant 'before_idx') qui a écrit dans 'target'
-static int find_last_def(const Instructions *ir, VARIABLE target, int before_idx) {
-    if (target.space == SPACE_CONST) return -1;
-    for (int i = before_idx - 1; i >= 0; i--) {
-        if (ir->data[i].op == UOP_NOP) continue;
-        if (same_var(ir->data[i].out, target)) return i;
-    }
-    return -1;
-}
-
 void simplify_flags(Instructions *ir) {
     if (!ir || ir->count == 0) return;
 
@@ -1804,16 +1118,9 @@ void simplify_flags(Instructions *ir) {
  * CONSTRUCTION DES BLOCS DE BASES
  * ========================================================================= */
 
- typedef struct {
-    uint64_t     start_addr;       // Adresse de début du bloc
-    uint64_t     end_addr;         // Adresse de fin (adresse de la dernière instruction + sa taille)
-    Instructions ir;               // Toutes les micro-opérations du bloc fusionnées
+ 
 
-    int          next_fallthrough; // Index du bloc suivant (branche FALSE ou suite séquentielle), -1 si fin
-    int          next_branch;      // Index du bloc cible d'un JMP ou CBRANCH (branche TRUE), -1 si aucun
-} BasicBlock;
 
-VEC_DEF(BasicBlock, BlockList);
 VEC_DEF(uint64_t, AddrList);
 
 static int cmp_u64(const void *a, const void *b) {
@@ -2297,10 +1604,85 @@ static bool is_call_jmp(const Instructions *ir, size_t k) {
     return (ir->data[k - 1].op == UOP_STORE && ir->data[k - 2].op == UOP_SUB);
 }
 
-// Construit le CFG d'une fonction à partir de ses instructions déjà liftées
-// (en supposant que chaque INSTRUCTION 'ins' possède ins->address, ins->size et ins->ir)
+// Extrait les paramètres d'une table de sauts x86-64 depuis l'IR d'un bloc se terminant par JMP indirect
+static bool extract_x86_jump_table(const Instructions *ir, size_t jmp_idx,
+                                   uint64_t *out_table_addr, VARIABLE *out_switch_var,
+                                   int *out_case_count, uint64_t *out_default_addr) {
+    if (jmp_idx == 0) return false;
+    const OPERATION *jmp_op = &ir->data[jmp_idx];
+    if (jmp_op->op != UOP_JMP || jmp_op->in0.space != SPACE_TEMP) return false;
+
+    // 1. Remonter le UOP_LOAD qui lit l'adresse cible dans la table : t_target = *(uint64_t *)t_addr
+    int load_idx = find_last_def(ir, jmp_op->in0, (int)jmp_idx);
+    if (load_idx < 0 || ir->data[load_idx].op != UOP_LOAD) return false;
+
+    VARIABLE addr_var = ir->data[load_idx].in0;
+    int add_idx = find_last_def(ir, addr_var, load_idx);
+    if (add_idx < 0 || ir->data[add_idx].op != UOP_ADD) return false;
+
+    // L'addition est (index * 8) + table_addr (ou table_addr + (index * 8))
+    const OPERATION *add_op = &ir->data[add_idx];
+    VARIABLE scaled_var = {0};
+    uint64_t table_addr = 0;
+
+    if (add_op->in1.space == SPACE_CONST) {
+        table_addr = add_op->in1.data;
+        scaled_var = add_op->in0;
+    } else if (add_op->in0.space == SPACE_CONST) {
+        table_addr = add_op->in0.data;
+        scaled_var = add_op->in1;
+    } else {
+        return false;
+    }
+
+    // 2. Remonter la multiplication/shift (index * 8 ou index << 3) pour trouver le registre d'index
+    VARIABLE idx_var = scaled_var;
+    int scale_idx = find_last_def(ir, scaled_var, add_idx);
+    if (scale_idx >= 0 && (ir->data[scale_idx].op == UOP_MUL || ir->data[scale_idx].op == UOP_SHL)) {
+        idx_var = ir->data[scale_idx].in0;
+    }
+
+    // Si idx_var est une copie de ecx (ex: mov eax, ecx), remonter jusqu'à ecx
+    int copy_idx = find_last_def(ir, idx_var, (scale_idx >= 0) ? scale_idx : add_idx);
+    if (copy_idx >= 0 && ir->data[copy_idx].op == UOP_COPY && ir->data[copy_idx].in0.space == SPACE_REG) {
+        idx_var = ir->data[copy_idx].in0;
+    }
+
+    // 3. Chercher un éventuel test de borne (cmp idx_var, MAX; ja default_addr) avant le saut
+    int case_count = 0;
+    uint64_t default_addr = 0;
+    for (int j = (int)jmp_idx - 1; j >= 0; j--) {
+        if (ir->data[j].op == UOP_CBRANCH && ir->data[j].in1.space == SPACE_CONST) {
+            default_addr = ir->data[j].in1.data;
+        }
+        if (ir->data[j].op == UOP_SUB && same_var(ir->data[j].in0, idx_var) &&
+            ir->data[j].in1.space == SPACE_CONST) {
+            case_count = (int)ir->data[j].in1.data + 1; // cmp ecx, 2 -> 3 cases (0, 1, 2)
+            break;
+        }
+    }
+
+    *out_table_addr   = table_addr;
+    *out_switch_var   = idx_var;
+    *out_case_count   = case_count;
+    *out_default_addr = default_addr;
+    return (table_addr > 0 && case_count > 0 && case_count <= 256);
+}
+
+static uint64_t read_table_entry(const uint8_t *buf, size_t off, uint8_t entry_size, bool big_endian) {
+    uint64_t v = 0;
+    if (big_endian) {
+        for (uint8_t b = 0; b < entry_size; b++) v = (v << 8) | buf[off + b];
+    } else {
+        for (uint8_t b = 0; b < entry_size; b++) v |= ((uint64_t)buf[off + b]) << (b * 8);
+    }
+    return v;
+}
+
+// Construit le CFG d'une fonction à partir de ses instructions et résout les tables de sauts
 BlockList build_cfg(const INSTRUCTION *ins_list, size_t ins_count,
-                    const INSTRUCTION_DEF *lexicon, ARCH_LIFT_INFO arch) {
+                    const INSTRUCTION_DEF *lexicon, ARCH_LIFT_INFO arch,
+                    const uint8_t *sec_bytes, size_t sec_size, uint64_t sec_base, bool big_endian) {
     BlockList blocks = {0};
     if (!ins_list || ins_count == 0) return blocks;
 
@@ -2312,6 +1694,8 @@ BlockList build_cfg(const INSTRUCTION *ins_list, size_t ins_count,
     vec_push(&leaders, func_start);
 
     Instructions tmp_ir = {0};
+    Instructions block_ir_preview = {0};
+
     for (size_t i = 0; i < ins_count; i++) {
         const INSTRUCTION *ins = &ins_list[i];
         uint64_t next_addr = ins->address + ins->size;
@@ -2319,12 +1703,65 @@ BlockList build_cfg(const INSTRUCTION *ins_list, size_t ins_count,
         tmp_ir.count = 0;
         lift_instruction(ins, lexicon, arch, &tmp_ir);
 
+        // Conserver un aperçu continu de l'IR pour analyser les tables de sauts en Passe 1
+        uint64_t base_t = block_ir_preview.count * 16;
+        for (size_t k = 0; k < tmp_ir.count; k++) {
+            OPERATION op = tmp_ir.data[k];
+            op.out = remap_temp(op.out, base_t);
+            op.in0 = remap_temp(op.in0, base_t);
+            op.in1 = remap_temp(op.in1, base_t);
+            vec_push(&block_ir_preview, op);
+        }
+
         for (size_t k = 0; k < tmp_ir.count; k++) {
             const OPERATION *op = &tmp_ir.data[k];
             if (op->op == UOP_CBRANCH || (op->op == UOP_JMP && !is_call_jmp(&tmp_ir, k))) {
                 VARIABLE target = (op->op == UOP_JMP) ? op->in0 : op->in1;
                 if (target.space == SPACE_CONST && target.data >= func_start && target.data < func_end) {
                     vec_push(&leaders, target.data);
+                } else if (op->op == UOP_JMP && target.space != SPACE_CONST && sec_bytes != NULL) {
+                    // Saut indirect : tenter d'extraire une table de sauts (switch / case)
+                    uint64_t tbl_addr = 0, def_addr = 0;
+                    VARIABLE sw_var = {0};
+                    int cnt = 0;
+                    if (extract_x86_jump_table(&block_ir_preview, block_ir_preview.count - 1,
+                                               &tbl_addr, &sw_var, &cnt, &def_addr)) {
+                        if (def_addr >= func_start && def_addr < func_end) {
+                            vec_push(&leaders, def_addr);
+                        }
+                        uint8_t ptr_sz = arch.ptr_size ? arch.ptr_size : 8;
+                        for (int c = 0; c < cnt; c++) {
+                            uint64_t entry_off = (tbl_addr - sec_base) + (uint64_t)c * ptr_sz;
+                            if (entry_off + ptr_sz <= sec_size) {
+                                uint64_t case_target = read_table_entry(sec_bytes, (size_t)entry_off, ptr_sz, big_endian);
+                                if (case_target >= func_start && case_target < func_end) {
+                                    vec_push(&leaders, case_target);
+                                }
+                            }
+                        }
+                        // Marquer le début de la table elle-même comme frontière pour stopper le code avant les données
+                        if (tbl_addr > func_start && tbl_addr < func_end) {
+                            func_end = tbl_addr;
+                        }
+                    }
+                    if (tbl_addr == 0) {
+                        for (size_t r = i + 1; r < ins_count; r++) {
+                            if (ins_list[r].opcode == UOP_RET) {
+                                uint64_t after_ret = ins_list[r].address + ins_list[r].size;
+                                tbl_addr = (after_ret + 7) & ~7ULL;
+                                break;
+                            }
+                        }
+                    }
+                    if (tbl_addr == 0) {
+                        for (size_t r = i + 1; r < ins_count; r++) {
+                            if (ins_list[r].opcode == UOP_RET) {
+                                uint64_t after_ret = ins_list[r].address + ins_list[r].size;
+                                tbl_addr = (after_ret + 7) & ~7ULL;
+                                break;
+                            }
+                        }
+                    }
                 }
                 if (next_addr < func_end) {
                     vec_push(&leaders, next_addr);
@@ -2332,12 +1769,13 @@ BlockList build_cfg(const INSTRUCTION *ins_list, size_t ins_count,
             }
         }
     }
+    vec_free(&block_ir_preview);
 
     // Tri et dédoublonnage des leaders
     qsort(leaders.data, leaders.count, sizeof(uint64_t), cmp_u64);
     size_t unique_cnt = 0;
     for (size_t i = 0; i < leaders.count; i++) {
-        if (i == 0 || leaders.data[i] != leaders.data[i - 1]) {
+        if ((i == 0 || leaders.data[i] != leaders.data[i - 1]) && leaders.data[i] < func_end) {
             leaders.data[unique_cnt++] = leaders.data[i];
         }
     }
@@ -2349,6 +1787,7 @@ BlockList build_cfg(const INSTRUCTION *ins_list, size_t ins_count,
         blk.start_addr       = leaders.data[b];
         blk.next_fallthrough = -1;
         blk.next_branch      = -1;
+        blk.default_target   = -1;
         vec_push(&blocks, blk);
     }
     vec_free(&leaders);
@@ -2359,6 +1798,7 @@ BlockList build_cfg(const INSTRUCTION *ins_list, size_t ins_count,
 
     for (size_t i = 0; i < ins_count; i++) {
         const INSTRUCTION *ins = &ins_list[i];
+        if (ins->address >= func_end) break; // Ne pas désassembler les données de la table de sauts !
 
         while (cur_blk + 1 < (int)blocks.count && ins->address >= blocks.data[cur_blk + 1].start_addr) {
             cur_blk++;
@@ -2388,7 +1828,7 @@ BlockList build_cfg(const INSTRUCTION *ins_list, size_t ins_count,
     }
     vec_free(&tmp_ir);
 
-    // 4. Liaison des arcs (fallthrough et branch)
+    // 4. Liaison des arcs (fallthrough, branch et switch_targets)
     for (size_t b = 0; b < blocks.count; b++) {
         BasicBlock *blk = &blocks.data[b];
         bool ends_with_uncond_jmp = false;
@@ -2398,7 +1838,25 @@ BlockList build_cfg(const INSTRUCTION *ins_list, size_t ins_count,
             if (op->op == UOP_JMP && !is_call_jmp(&blk->ir, k)) {
                 ends_with_uncond_jmp = true;
                 if (op->in0.space == SPACE_CONST) {
-                blk->next_branch = find_block_by_addr(&blocks, op->in0.data);
+                    blk->next_branch = find_block_by_addr(&blocks, op->in0.data);
+                } else if (sec_bytes != NULL) {
+                    uint64_t tbl_addr = 0, def_addr = 0;
+                    VARIABLE sw_var = {0};
+                    int cnt = 0;
+                    if (extract_x86_jump_table(&blk->ir, k, &tbl_addr, &sw_var, &cnt, &def_addr)) {
+                        blk->switch_var     = sw_var;
+                        blk->switch_count   = cnt;
+                        blk->switch_targets = malloc(sizeof(int) * (size_t)cnt);
+                        blk->default_target = (def_addr > 0) ? find_block_by_addr(&blocks, def_addr) : -1;
+
+                        uint8_t ptr_sz = arch.ptr_size ? arch.ptr_size : 8;
+                        for (int c = 0; c < cnt; c++) {
+                            uint64_t entry_off = (tbl_addr - sec_base) + (uint64_t)c * ptr_sz;
+                            uint64_t case_target = (entry_off + ptr_sz <= sec_size)
+                                                   ? read_table_entry(sec_bytes, (size_t)entry_off, ptr_sz, big_endian) : 0;
+                            blk->switch_targets[c] = find_block_by_addr(&blocks, case_target);
+                        }
+                    }
                 }
             } else if (op->op == UOP_CBRANCH) {
                 if (op->in1.space == SPACE_CONST) {
@@ -2415,57 +1873,26 @@ BlockList build_cfg(const INSTRUCTION *ins_list, size_t ins_count,
     return blocks;
 }
 
+
 typedef enum {
-    REG_BLOCK,     // Un BasicBlock simple
-    REG_SEQ,       // Séquence : A ; B
-    REG_IF,        // if (cond) { then_reg } else { else_reg }
-    REG_DO_WHILE,  // do { body } while (cond);
-    REG_WHILE      // while (cond) { body }
+    REG_BLOCK, REG_SEQ, REG_IF, REG_DO_WHILE, REG_WHILE, REG_SWITCH
 } RegionType;
 
 typedef struct Region {
-    RegionType     type;
-    int            block_idx;   // Si REG_BLOCK
-    OPERATION      cond_op;     // Condition (ex: t250 = SLTE(ecx, 0))
-    bool           negate_cond; // true si on prend la branche fallthrough (faux du saut)
-    struct Region *left;        // then_reg ou body
-    struct Region *right;       // else_reg ou suite de séquence
+    RegionType      type;
+    int             block_idx;
+    OPERATION       cond_op;
+    bool            negate_cond;
+    OPERATION       cond_op2;
+    bool            negate_cond2;
+    uint8_t         logic_op;
+    VARIABLE        switch_var;
+    struct Region **case_regions;
+    int             case_count;
+    struct Region  *default_reg;
+    struct Region  *left;
+    struct Region  *right;
 } Region;
-
-// Récupère l'opération de comparaison qui alimente le CBRANCH d'un bloc
-static OPERATION extract_branch_cond(const BasicBlock *blk) {
-    OPERATION empty = {0};
-    if (blk->ir.count < 2) return empty;
-    const OPERATION *br = &blk->ir.data[blk->ir.count - 1];
-    if (br->op != UOP_CBRANCH) return empty;
-
-    // Cherche l'instruction qui produit br->in0
-    int cond_idx = -1;
-    for (int i = (int)blk->ir.count - 2; i >= 0; i--) {
-        if (blk->ir.data[i].op == UOP_NOP) continue;
-        if (same_var(blk->ir.data[i].out, br->in0)) {
-            cond_idx = i;
-            break;
-        }
-    }
-    if (cond_idx < 0) return empty;
-
-    OPERATION cond = blk->ir.data[cond_idx];
-
-    // Cas spécifique UOP_DBRA : loop_ok = XOR(is_end, 1) où is_end = EQ(reg, 0xFFFF)
-    if (cond.op == UOP_XOR && is_const_val(cond.in1, 1)) {
-        for (int j = cond_idx - 1; j >= 0; j--) {
-            if (blk->ir.data[j].op == UOP_NOP) continue;
-            if (same_var(blk->ir.data[j].out, cond.in0) && blk->ir.data[j].op == UOP_EQ) {
-                OPERATION neq = blk->ir.data[j];
-                neq.op = UOP_NEQ;
-                return neq;
-            }
-        }
-    }
-
-    return cond;
-}
 
 static Region *new_region(RegionType type) {
     Region *r = calloc(1, sizeof(Region));
@@ -2474,41 +1901,119 @@ static Region *new_region(RegionType type) {
     return r;
 }
 
+static Region *build_dream_from_reach(BoolPool *pool, const BlockList *blocks,
+                                      int start, int end, BoolExpr **reach) {
+    Region *root = NULL;
+
+    for (int b = start; b < end; b++) {
+        if (!reach[b] || reach[b]->type == BOOL_FALSE) continue;
+
+        if (reach[b]->type == BOOL_TRUE) {
+            Region *blk_reg = new_region(REG_BLOCK);
+            blk_reg->block_idx = b;
+            reach[b] = bool_const(pool, false);
+
+            if (!root) root = blk_reg;
+            else {
+                Region *seq = new_region(REG_SEQ);
+                seq->left = root; seq->right = blk_reg;
+                root = seq;
+            }
+            continue;
+        }
+
+        OPERATION pivot = {0};
+        if (!find_first_atom(reach[b], &pivot)) continue;
+
+        // Tableaux locaux sur la pile (plus de calloc/free !)
+        BoolExpr *reach_then[512] = {0};
+        BoolExpr *reach_else[512] = {0};
+
+        for (int k = b; k < end && k < 512; k++) {
+            if (!reach[k] || reach[k]->type == BOOL_FALSE) continue;
+            if (reach[k]->type == BOOL_TRUE) break;
+
+            reach_then[k] = bool_restrict(pool, reach[k], pivot, true);
+            reach_else[k] = bool_restrict(pool, reach[k], pivot, false);
+            reach[k]      = bool_const(pool, false);
+        }
+
+        Region *then_reg = build_dream_from_reach(pool, blocks, b, end, reach_then);
+        Region *else_reg = build_dream_from_reach(pool, blocks, b, end, reach_else);
+
+        Region *if_reg = new_region(REG_IF);
+        if_reg->cond_op     = pivot;
+        if_reg->negate_cond = false;
+        if_reg->left        = then_reg;
+        if_reg->right       = else_reg;
+
+        if (!if_reg->left && if_reg->right) {
+            if_reg->left        = if_reg->right;
+            if_reg->right       = NULL;
+            if_reg->negate_cond = true;
+        }
+
+        if (!root) root = if_reg;
+        else {
+            Region *seq = new_region(REG_SEQ);
+            seq->left = root; seq->right = if_reg;
+            root = seq;
+        }
+    }
+    return root;
+}
+
+Region *structure_dag_dream(const BlockList *blocks, int start, int stop_block) {
+    static BoolPool pool;
+    bool_pool_init(&pool); // Réinitialise toute la pool en O(1) !
+
+    int end = (stop_block != -1) ? stop_block : (int)blocks->count;
+    if (start < 0 || start >= end || end > 512) return NULL;
+
+    BoolExpr *reach[512] = {0};
+    compute_reaching_conditions(&pool, blocks, start, end, reach);
+    return build_dream_from_reach(&pool, blocks, start, end, reach);
+}
+
 // Construit l'arbre structuré entre 'cur' et 'stop_block' (exclus)
 // Ajoute `bool *visited` en paramètre de `structure_cfg` :
-Region *structure_cfg(const BlockList *blocks, int cur, int stop_block, bool *visited) {
+Region *structure_cfg(const BlockList *blocks, int cur, int stop_block, bool *visited, int depth) {
+    if (depth > 256) return NULL;
     if (cur < 0 || cur >= (int)blocks->count || cur == stop_block) return NULL;
     if (visited[cur]) return NULL;
 
     const BasicBlock *blk = &blocks->data[cur];
 
-    // 1. Détection d'une boucle multi-blocs (ex: boucle infinie Arduino `while (1)` ou `do ... while`)
+    // 1. Détection de TOUTES les boucles multi-blocs dont l'en-tête est `cur`
+    // On cherche le bloc le plus éloigné `back_src > cur` qui saute vers `cur`
     int back_src = -1;
-    for (int b = cur + 1; b < (int)blocks->count && b != stop_block; b++) {
+    for (int b = (stop_block != -1 ? stop_block - 1 : (int)blocks->count - 1); b > cur; b--) {
         if (!visited[b] && blocks->data[b].next_branch == cur) {
             back_src = b;
             break;
         }
     }
 
-    
     if (back_src != -1) {
         const BasicBlock *tail = &blocks->data[back_src];
         bool is_infinite = (tail->next_fallthrough == -1);
 
-        // Si `cur` a un branchement conditionnel de sortie (> back_src) et `tail` reboucle inconditionnellement,
-        // alors c'est un vrai `while (!cond) { body }` (et non `while (1)`) !
-        if (is_infinite && blk->next_branch > back_src && blk->next_fallthrough != -1) {
-            visited[cur] = true;
-            visited[back_src] = true;
+        visited[cur] = true;
+        visited[back_src] = true;
 
+        Region *head_reg = new_region(REG_BLOCK);
+        head_reg->block_idx = cur;
+
+        // Cas A : Boucle `while (!cond)` pré-testée (`cur` saute vers la sortie `> back_src`)
+        if (is_infinite && blk->next_branch > back_src && blk->next_fallthrough != -1) {
             Region *wh = new_region(REG_WHILE);
             wh->cond_op     = extract_branch_cond(blk);
-            wh->negate_cond = true; // On boucle tant que le saut de sortie n'est PAS pris
+            wh->negate_cond = true;
 
-            Region *body = structure_cfg(blocks, blk->next_fallthrough, back_src, visited);
+            Region *body = structure_cfg(blocks, blk->next_fallthrough, back_src, visited, depth + 1);
             Region *tail_reg = new_region(REG_BLOCK);
             tail_reg->block_idx = back_src;
+
             if (body) {
                 Region *seq_b = new_region(REG_SEQ);
                 seq_b->left = body; seq_b->right = tail_reg;
@@ -2517,46 +2022,56 @@ Region *structure_cfg(const BlockList *blocks, int cur, int stop_block, bool *vi
                 wh->left = tail_reg;
             }
 
-            // Bloc `cur` (instructions avant le test) + `wh` + suite après `blk->next_branch`
-            Region *self = new_region(REG_BLOCK);
-            self->block_idx = cur;
             Region *seq1 = new_region(REG_SEQ);
-            seq1->left = self; seq1->right = wh;
+            seq1->left = head_reg; seq1->right = wh;
 
-            Region *after = structure_cfg(blocks, blk->next_branch, stop_block, visited);
+            Region *after = structure_cfg(blocks, blk->next_branch, stop_block, visited, depth + 1);
             if (!after) return seq1;
             Region *seq2 = new_region(REG_SEQ);
             seq2->left = seq1; seq2->right = after;
             return seq2;
         }
 
-            Region *loop = new_region(is_infinite ? REG_WHILE : REG_DO_WHILE);
-            if (is_infinite) {
-                loop->cond_op.op  = UOP_NEQ;
-                loop->cond_op.in0 = var_const(1, 1);
-                loop->cond_op.in1 = var_const(1, 0);
-            } else {
-                loop->cond_op = extract_branch_cond(tail);
-            }
-
-            // Structurer le corps de la boucle de `cur` jusqu'à `back_src`
-            loop->left = structure_cfg(blocks, cur, back_src + 1, visited);
-
-            // Continuer après la boucle (si elle a une sortie)
-            int exit_blk = is_infinite ? (back_src + 1) : tail->next_fallthrough;
-            Region *after = structure_cfg(blocks, exit_blk, stop_block, visited);
-            if (!after) return loop;
-
-            Region *seq = new_region(REG_SEQ);
-            seq->left  = loop;
-            seq->right = after;
-            return seq;
+        // Cas B : Boucle `while (1)` ou `do { ... } while (cond)` multi-blocs
+        Region *loop = new_region(is_infinite ? REG_WHILE : REG_DO_WHILE);
+        if (is_infinite) {
+            loop->cond_op.op  = UOP_NEQ;
+            loop->cond_op.in0 = var_const(1, 1);
+            loop->cond_op.in1 = var_const(1, 0);
+        } else {
+            loop->cond_op = extract_branch_cond(tail);
         }
+
+        int next_in_loop = (blk->next_branch != -1 && blk->next_branch > cur && blk->next_branch < back_src)
+                           ? blk->next_branch : blk->next_fallthrough;
+        Region *mid_body = structure_cfg(blocks, next_in_loop, back_src, visited, depth + 1);
+        Region *tail_reg = new_region(REG_BLOCK);
+        tail_reg->block_idx = back_src;
+
+        Region *full_body = head_reg;
+        if (mid_body) {
+            Region *s1 = new_region(REG_SEQ);
+            s1->left = full_body; s1->right = mid_body;
+            full_body = s1;
+        }
+        Region *s2 = new_region(REG_SEQ);
+        s2->left = full_body; s2->right = tail_reg;
+        loop->left = s2;
+
+        int exit_blk = is_infinite ? (back_src + 1) : tail->next_fallthrough;
+        Region *after = structure_cfg(blocks, exit_blk, stop_block, visited, depth + 1);
+        if (!after) return loop;
+
+        Region *seq = new_region(REG_SEQ);
+        seq->left = loop; seq->right = after;
+        return seq;
+    }
+
+    // Marquer `cur` comme visité et créer son nœud `self`
     visited[cur] = true;
     Region *self = new_region(REG_BLOCK);
     self->block_idx = cur;
 
-    // Cas 1 : Auto-boucle sur un seul bloc (do { ... } while (cond);)
     // Cas 1 : Auto-boucle sur un seul bloc (do { ... } while (cond);)
     if (blk->next_branch == cur) {
         bool is_infinite = (blk->next_fallthrough == -1);
@@ -2570,7 +2085,7 @@ Region *structure_cfg(const BlockList *blocks, int cur, int stop_block, bool *vi
         }
         loop->left = self;
 
-        Region *after = structure_cfg(blocks, blk->next_fallthrough, stop_block, visited);
+        Region *after = structure_cfg(blocks, blk->next_fallthrough, stop_block, visited, depth + 1);
         if (!after) return loop;
 
         Region *seq = new_region(REG_SEQ);
@@ -2578,29 +2093,109 @@ Region *structure_cfg(const BlockList *blocks, int cur, int stop_block, bool *vi
         seq->right = after;
         return seq;
     }
+    // Cas 1b : Table de sauts -> switch (switch_var) { case 0: ... default: ... }
+    if (blk->switch_count > 0) {
+        Region *sw = new_region(REG_SWITCH);
+        sw->switch_var   = blk->switch_var;
+        sw->case_count   = blk->switch_count;
+        sw->case_regions = calloc((size_t)sw->case_count, sizeof(Region *));
 
-    // Cas 2 : Branchement conditionnel en avant (while pré-testé, if/else, ou if simple)
+        // Le bloc de convergence `merge` est le bloc immédiatement après le dernier `case`
+        int max_case_blk = cur;
+        for (int c = 0; c < sw->case_count; c++) {
+            if (blk->switch_targets[c] > max_case_blk) max_case_blk = blk->switch_targets[c];
+        }
+        int merge = (max_case_blk + 1 < (int)blocks->count) ? max_case_blk + 1 : stop_block;
+
+        // Structurer chaque case (en s'arrêtant au début du case suivant ou à `merge`)
+        for (int c = 0; c < sw->case_count; c++) {
+            int target_blk = blk->switch_targets[c];
+            int bound = merge;
+            for (int other = 0; other < sw->case_count; other++) {
+                int ob = blk->switch_targets[other];
+                if (ob > target_blk && ob < bound) bound = ob;
+            }
+            if (blk->default_target > target_blk && blk->default_target < bound) {
+                bound = blk->default_target;
+            }
+            sw->case_regions[c] = structure_cfg(blocks, target_blk, bound, visited, depth + 1);
+        }
+
+        if (blk->default_target != -1 && blk->default_target < merge) {
+            sw->default_reg = structure_cfg(blocks, blk->default_target, merge, visited, depth + 1);
+        }
+
+        Region *seq1 = new_region(REG_SEQ);
+        seq1->left = self; seq1->right = sw;
+
+        Region *after = structure_cfg(blocks, merge, stop_block, visited, depth + 1);
+        if (!after) return seq1;
+        Region *seq2 = new_region(REG_SEQ);
+        seq2->left = seq1; seq2->right = after;
+        return seq2;
+    }
+    // Cas 2 : Branchement conditionnel
     if (blk->next_branch != -1 && blk->next_fallthrough != -1) {
         int b_true  = blk->next_branch;
         int b_false = blk->next_fallthrough;
         OPERATION cond = extract_branch_cond(blk);
 
+        // Sous-cas 2-OR / 2-AND : Motif court-circuit à 2 tests consécutifs
+        // - Variante A (De Morgan &&) : cur saute à `b_true` si cond1, next_blk saute à `b_true` si cond2 -> corps exécuté si (!cond1 && !cond2)
+        // - Variante B (Court-circuit ||) : cur saute à `b_true` si cond1, next_blk saute à `after_blk` si !cond2 -> corps exécuté si (cond1 || cond2)
+        if (b_false > cur && b_false < (int)blocks->count && !visited[b_false]) {
+            const BasicBlock *next_blk = &blocks->data[b_false];
+            bool var_and = (next_blk->next_branch == b_true && next_blk->next_fallthrough > b_false && b_true >= next_blk->next_fallthrough);
+            bool var_or  = (next_blk->next_fallthrough == b_true && next_blk->next_branch > b_true);
+
+            if (var_and || var_or) {
+                visited[b_false] = true;
+                OPERATION cond2 = extract_branch_cond(next_blk);
+                int body_start = var_and ? next_blk->next_fallthrough : b_true;
+                int after_blk  = var_and ? b_true : next_blk->next_branch;
+
+                Region *if_logic = new_region(REG_IF);
+                if_logic->cond_op      = cond;
+                if_logic->negate_cond  = var_and ? true  : false;
+                if_logic->cond_op2     = cond2;
+                if_logic->negate_cond2 = var_and ? true  : true;
+                if_logic->logic_op     = var_and ? 1     : 2; // 1 = &&, 2 = ||
+                if_logic->left         = structure_cfg(blocks, body_start, after_blk, visited, depth + 1);
+
+                Region *seq1 = new_region(REG_SEQ);
+                seq1->left = self; seq1->right = if_logic;
+
+                Region *after = structure_cfg(blocks, after_blk, stop_block, visited, depth + 1);
+                if (!after) return seq1;
+                Region *seq2 = new_region(REG_SEQ);
+                seq2->left = seq1; seq2->right = after;
+                return seq2;
+            }
+        }
+
+
+
+        
+        
+        
+        
+        
         if (b_true > b_false) {
             int last_inside = b_true - 1;
             const BasicBlock *end_blk = &blocks->data[last_inside];
 
-            // Sous-cas 2a : Boucle while (!cond) { ... } (le bloc avant b_true reboucle vers cur)
+            // Sous-cas 2a : Boucle while (!cond) { ... }
             if (end_blk->next_fallthrough == -1 && end_blk->next_branch == cur) {
                 Region *wh = new_region(REG_WHILE);
                 wh->cond_op     = cond;
-                wh->negate_cond = true; // On reste dans la boucle tant que le saut de sortie n'est pas pris
-                wh->left        = structure_cfg(blocks, b_false, b_true, visited);
+                wh->negate_cond = true;
+                wh->left        = structure_cfg(blocks, b_false, b_true, visited, depth + 1);
 
                 Region *seq1 = new_region(REG_SEQ);
                 seq1->left  = self;
                 seq1->right = wh;
 
-                Region *after = structure_cfg(blocks, b_true, stop_block, visited);
+                Region *after = structure_cfg(blocks, b_true, stop_block, visited, depth + 1);
                 if (!after) return seq1;
 
                 Region *seq2 = new_region(REG_SEQ);
@@ -2609,7 +2204,7 @@ Region *structure_cfg(const BlockList *blocks, int cur, int stop_block, bool *vi
                 return seq2;
             }
 
-            // Sous-cas 2b : if (!cond) { ... } else { ... } (le bloc avant b_true saute par-dessus b_true vers merge)
+            // Sous-cas 2b : if (!cond) { ... } else { ... }
             if (end_blk->next_fallthrough == -1 && end_blk->next_branch > b_true &&
                 (stop_block == -1 || end_blk->next_branch <= stop_block)) {
                 int merge = end_blk->next_branch;
@@ -2617,14 +2212,14 @@ Region *structure_cfg(const BlockList *blocks, int cur, int stop_block, bool *vi
                 Region *if_else = new_region(REG_IF);
                 if_else->cond_op     = cond;
                 if_else->negate_cond = true;
-                if_else->left  = structure_cfg(blocks, b_false, merge, visited); // branche THEN
-                if_else->right = structure_cfg(blocks, b_true, merge, visited);  // branche ELSE
+                if_else->left  = structure_cfg(blocks, b_false, merge, visited, depth + 1);
+                if_else->right = structure_cfg(blocks, b_true, merge, visited, depth + 1);
 
                 Region *seq1 = new_region(REG_SEQ);
                 seq1->left  = self;
                 seq1->right = if_else;
 
-                Region *after = structure_cfg(blocks, merge, stop_block, visited);
+                Region *after = structure_cfg(blocks, merge, stop_block, visited, depth + 1);
                 if (!after) return seq1;
 
                 Region *seq2 = new_region(REG_SEQ);
@@ -2637,13 +2232,13 @@ Region *structure_cfg(const BlockList *blocks, int cur, int stop_block, bool *vi
             Region *if_reg = new_region(REG_IF);
             if_reg->cond_op     = cond;
             if_reg->negate_cond = true;
-            if_reg->left        = structure_cfg(blocks, b_false, b_true, visited);
+            if_reg->left        = structure_cfg(blocks, b_false, b_true, visited, depth + 1);
 
             Region *seq1 = new_region(REG_SEQ);
             seq1->left  = self;
             seq1->right = if_reg;
 
-            Region *after = structure_cfg(blocks, b_true, stop_block, visited);
+            Region *after = structure_cfg(blocks, b_true, stop_block, visited, depth + 1);
             if (!after) return seq1;
 
             Region *seq2 = new_region(REG_SEQ);
@@ -2653,10 +2248,11 @@ Region *structure_cfg(const BlockList *blocks, int cur, int stop_block, bool *vi
         }
     }
 
-    // Cas 3 : Suite séquentielle ou saut en avant
+    // Cas 3 : Suite séquentielle ou saut en avant UNIQUEMENT
     int next = (blk->next_branch != -1) ? blk->next_branch : blk->next_fallthrough;
+    if (next <= cur) next = -1;
     if (stop_block != -1 && next >= stop_block) next = -1;
-    Region *after = structure_cfg(blocks, next, stop_block, visited);
+    Region *after = structure_cfg(blocks, next, stop_block, visited, depth + 1);
     if (!after) return self;
 
     Region *seq = new_region(REG_SEQ);
@@ -2664,6 +2260,7 @@ Region *structure_cfg(const BlockList *blocks, int cur, int stop_block, bool *vi
     seq->right = after;
     return seq;
 }
+
 
 
 
@@ -2716,8 +2313,22 @@ static void print_c_var(VARIABLE v, ARCH_LIFT_INFO arch) {
 }
 
 // Affiche une condition (OPERATION de comparaison) en C, avec inversion éventuelle
-static void print_c_cond(OPERATION cond, bool negate,ARCH_LIFT_INFO arch) {
+static void print_c_cond(OPERATION cond, bool negate, ARCH_LIFT_INFO arch) {
     uint8_t op = cond.op;
+
+    // 1. Cas boucle infinie : 1 != 0 -> 1
+    if (op == UOP_NEQ && is_const_val(cond.in0, 1) && is_const_val(cond.in1, 0)) {
+        printf("1");
+        return;
+    }
+
+    // 2. Cas drapeau inversé non replié : XOR(Z, 1) -> !Z (ou Z si negate == true)
+    if (op == UOP_XOR && is_const_val(cond.in1, 1)) {
+        if (!negate) printf("!");
+        print_c_var(cond.in0, arch);
+        return;
+    }
+
     if (negate) {
         switch (op) {
             case UOP_EQ:   op = UOP_NEQ;  break;
@@ -2736,6 +2347,18 @@ static void print_c_cond(OPERATION cond, bool negate,ARCH_LIFT_INFO arch) {
         printf("(int%u_t)", cond.in0.size * 8);
     }
     print_c_var(cond.in0,arch);
+
+    // Cas boucle infinie : 1 != 0 -> 1
+    if (op == UOP_NEQ && is_const_val(cond.in0, 1) && is_const_val(cond.in1, 0)) {
+        printf("1");
+        return;
+    }
+    // Cas drapeau inversé non replié : XOR(Z, 1) -> !Z
+    if (op == UOP_XOR && is_const_val(cond.in1, 1)) {
+        printf("!");
+        print_c_var(cond.in0, arch);
+        return;
+    }
 
     switch (op) {
         case UOP_EQ:   printf(" == "); break;
@@ -2773,16 +2396,186 @@ static bool can_fold_temp(const BasicBlock *blk, VARIABLE tmp, size_t def_idx, s
            is_var_unmodified(&blk->ir, def->in1, (int)def_idx, (int)use_idx);
 }
 
-// Affiche une variable ou déplie récursivement son expression si c'est un temporaire pliable
+// Résout un nom matériel connu pour une adresse absolue ou (base + offset)
+static const char *resolve_hw_name(uint64_t addr, ARCH_LIFT_INFO arch) {
+    // 1. Amiga Custom Chips ($DFF000..$DFF1FE) et vecteurs 68000
+    if (arch.reg_base == REG_D0) {
+        if (addr == 0x006c) return "VEC_LEVEL3_VBL";
+        if (addr >= 0xdff000 && addr <= 0xdff1fe) {
+            switch (addr - 0xdff000) {
+                case 0x002: return "DMACONR";
+                case 0x004: return "VPOSR";
+                case 0x006: return "VHPOSR";
+                case 0x00a: return "JOY0DAT";
+                case 0x00c: return "JOY1DAT";
+                case 0x01c: return "INTENAR";
+                case 0x01e: return "INTREQR";
+                case 0x080: return "COP1LCH";
+                case 0x084: return "COP2LCH";
+                case 0x088: return "COPJMP1";
+                case 0x096: return "DMACON";
+                case 0x09a: return "INTENA";
+                case 0x09c: return "INTREQ";
+                case 0x09e: return "ADKCON";
+                case 0x100: return "BPLCON0";
+                case 0x102: return "BPLCON1";
+                case 0x180: return "COLOR00";
+                case 0x182: return "COLOR01";
+            }
+        }
+    }
+    // 2. Registres I/O AVR (ATmega328P / Arduino Uno)
+    if (arch.reg_base == REG_AVR_R0) {
+        switch (addr) {
+            case 0x23: return "PINB";
+            case 0x24: return "DDRB";
+            case 0x25: return "PORTB";
+            case 0x26: return "PINC";
+            case 0x27: return "DDRC";
+            case 0x28: return "PORTC";
+            case 0x29: return "PIND";
+            case 0x2a: return "DDRD";
+            case 0x2b: return "PORTD";
+        }
+    }
+    return NULL;
+}
+
+// Vérifie si un registre (ex: a0) chargé à `def_idx` peut être propagé jusqu'à `use_idx`
+static bool can_propagate_reg(const BasicBlock *blk, VARIABLE reg, size_t def_idx, size_t use_idx) {
+    if (reg.space != SPACE_REG || is_any_flag(reg)) return false;
+    const OPERATION *def = &blk->ir.data[def_idx];
+
+    // Ne jamais propager une auto-modification (ex: d0 = d0 + x) pour éviter la duplication d'expression
+    if (same_var(def->out, def->in0) || same_var(def->out, def->in1)) return false;
+
+    if (def->op != UOP_COPY && def->op != UOP_LOAD && def->op != UOP_ADD) return false;
+    if (reg.space != SPACE_REG || is_any_flag(reg)) return false;
+   
+
+    // On propage uniquement les copies simples (a0 = 0xdff000, a0 = bss_7a3c, a0 = a6 + 8)
+    if (def->op != UOP_COPY && def->op != UOP_LOAD && def->op != UOP_ADD) return false;
+
+    // Le registre ne doit pas être lu ni réécrit entre def_idx et use_idx, ni après use_idx
+    // (s'il est réécrit juste après use_idx ou en fin de bloc, sa valeur intermédiaire est morte)
+    for (size_t j = def_idx + 1; j < use_idx; j++) {
+        const OPERATION *op = &blk->ir.data[j];
+        if (op->op == UOP_NOP) continue;
+        if (same_var(op->out, reg) || same_var(op->in0, reg) || same_var(op->in1, reg)) {
+            return false;
+        }
+    }
+
+    // Vérifier que les sources de `def` (in0, in1) n'ont pas changé entre def_idx et use_idx
+    if (!is_var_unmodified(&blk->ir, def->in0, (int)def_idx, (int)use_idx) ||
+        !is_var_unmodified(&blk->ir, def->in1, (int)def_idx, (int)use_idx)) {
+        return false;
+    }
+
+    // Vérifier que `reg` est réécrit plus tard dans le bloc (sinon c'est une sortie du bloc, comme d0 avant ret)
+    for (size_t j = use_idx + 1; j < blk->ir.count; j++) {
+        const OPERATION *op = &blk->ir.data[j];
+        if (op->op == UOP_NOP) continue;
+        if (same_var(op->in0, reg) || same_var(op->in1, reg)) return false; // encore lu plus tard
+        if (same_var(op->out, reg)) return true; // écrasé plus tard -> propagation sûre !
+    }
+    return false;
+}
+
+static void print_c_expr(VARIABLE v, const BasicBlock *blk, size_t cur_idx,
+                         ARCH_LIFT_INFO arch, bool fold_temps);
+// Affiche un déréférencement mémoire en détectant les registres hardware, arguments et variables locales
+static void print_c_deref(uint8_t size, VARIABLE addr_var, const BasicBlock *blk, size_t cur_idx,
+                          ARCH_LIFT_INFO arch, bool fold_temps) {
+    // Cas A : Adresse constante directe (ex: *(uint32_t *)0x6c ou *(uint8_t *)0x24)
+    if (addr_var.space == SPACE_CONST) {
+        const char *hw = resolve_hw_name(addr_var.data, arch);
+        if (hw) {
+            printf("%s", hw);
+            return;
+        }
+    }
+
+    // Cas B : Adresse calculée via temporaire (ex: a0 + 0x9a, a6 + 8, a4 - 0x7a3c)
+    // OU via un registre propagé (ex: a0 = bss_7a3c; *(uint16_t *)a0 -> *(uint16_t *)bss_7a3c)
+    if (fold_temps && (addr_var.space == SPACE_TEMP || addr_var.space == SPACE_REG)) {
+        int def_idx = find_last_def(&blk->ir, addr_var, (int)cur_idx);
+        bool is_foldable = (def_idx >= 0) && (
+            (addr_var.space == SPACE_TEMP && can_fold_temp(blk, addr_var, (size_t)def_idx, cur_idx)) ||
+            (addr_var.space == SPACE_REG  && can_propagate_reg(blk, addr_var, (size_t)def_idx, cur_idx))
+        );
+
+        if (is_foldable) {
+            const OPERATION *def = &blk->ir.data[def_idx];
+            if (def->op == UOP_ADD && def->in1.space == SPACE_CONST) {
+                int64_t off = (int64_t)def->in1.data;
+
+                // 1. Frame pointer (a6 sur 68000, rbp/ebp sur x86) -> arg_X / local_X
+                bool is_fp = (arch.reg_base == REG_D0  && def->in0.space == SPACE_REG && def->in0.data == var_reg(4, REG_A6).data) ||
+                             (arch.reg_base == REG_RAX && def->in0.space == SPACE_REG && def->in0.data == var_reg(8, REG_RBP).data);
+                if (is_fp) {
+                    if (off >= 8)     printf("arg_%llx",   (unsigned long long)off);
+                    else if (off < 0) printf("local_%llx", (unsigned long long)(-off));
+                    else              printf("saved_fp");
+                    return;
+                }
+
+                // 2. Pointeur de base global Amiga (a4 - 0x7a3c -> bss_7a3c)
+                if (arch.reg_base == REG_D0 && def->in0.space == SPACE_REG &&
+                    def->in0.data == var_reg(4, REG_A4).data && off < 0) {
+                    printf("bss_%llx", (unsigned long long)(-off));
+                    return;
+                }
+
+                // 3. Base hardware connue dans un registre (ex: a0 = 0xdff000; *(a0 + 0x9a) -> INTENA)
+                if (def->in0.space == SPACE_REG && off >= 0) {
+                    int reg_def = find_last_def(&blk->ir, def->in0, def_idx);
+                    if (reg_def >= 0 && blk->ir.data[reg_def].op == UOP_COPY &&
+                        blk->ir.data[reg_def].in0.space == SPACE_CONST) {
+                        const char *hw = resolve_hw_name(blk->ir.data[reg_def].in0.data + (uint64_t)off, arch);
+                        if (hw) {
+                            printf("%s", hw);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Affichage standard *(uintX_t *)expr
+    printf("*(uint%u_t *)", size * 8);
+    print_c_expr(addr_var, blk, cur_idx, arch, fold_temps);
+}
+
+
+// Affiche une variable ou déplie récursivement son expression (avec gestion des offsets négatifs et registres propagés)
 static void print_c_expr(VARIABLE v, const BasicBlock *blk, size_t cur_idx,
                          ARCH_LIFT_INFO arch, bool fold_temps) {
-    if (fold_temps && v.space == SPACE_TEMP) {
+    if (fold_temps && (v.space == SPACE_TEMP || v.space == SPACE_REG)) {
         int def_idx = find_last_def(&blk->ir, v, (int)cur_idx);
-        if (def_idx >= 0 && can_fold_temp(blk, v, (size_t)def_idx, cur_idx)) {
+        bool is_foldable = (def_idx >= 0) && (
+            (v.space == SPACE_TEMP && can_fold_temp(blk, v, (size_t)def_idx, cur_idx)) ||
+            (v.space == SPACE_REG  && can_propagate_reg(blk, v, (size_t)def_idx, cur_idx))
+        );
+
+        if (is_foldable) {
             const OPERATION *def = &blk->ir.data[def_idx];
-            if (def->op == UOP_LOAD) {
-                printf("*(uint%u_t *)", def->out.size * 8);
+            if (def->op == UOP_COPY) {
                 print_c_expr(def->in0, blk, (size_t)def_idx, arch, fold_temps);
+                return;
+            }
+            if (def->op == UOP_LOAD) {
+                print_c_deref(def->out.size, def->in0, blk, (size_t)def_idx, arch, fold_temps);
+                return;
+            }
+            // Affichage propre des additions avec constante négative : (a4 - 0x7a3c)
+            if (def->op == UOP_ADD && def->in1.space == SPACE_CONST && (int64_t)def->in1.data < 0) {
+                int64_t neg = -(int64_t)def->in1.data;
+                printf("(");
+                print_c_expr(def->in0, blk, (size_t)def_idx, arch, fold_temps);
+                if (neg < 16) printf(" - %lld)", (long long)neg);
+                else          printf(" - 0x%llx)", (unsigned long long)neg);
                 return;
             }
             const char *sym = (def->op == UOP_ADD) ? "+" : (def->op == UOP_SUB) ? "-" :
@@ -2805,6 +2598,73 @@ static void print_c_expr(VARIABLE v, const BasicBlock *blk, size_t cur_idx,
 
 bool fold_temps = true;
 
+// Affiche un appel de fonction C avec ses arguments ABI et son éventuelle valeur de retour
+static void print_c_call(const BasicBlock *blk, size_t call_idx, ARCH_LIFT_INFO arch,
+                         const SymbolVec *syms, uint16_t sec_idx) {
+    const OPERATION *jmp_op = &blk->ir.data[call_idx + 2];
+
+    // 1. Déterminer le registre de retour selon l'architecture
+    VARIABLE ret_var = {0};
+    if (arch.reg_base == REG_RAX)         ret_var = var_reg(4, REG_EAX);
+    else if (arch.reg_base == REG_D0)     ret_var = var_reg(4, REG_D0);
+    else if (arch.reg_base == REG_6502_X) ret_var = var_reg(1, REG_6502_A);
+    else if (arch.reg_base == REG_AVR_R0) ret_var = var_reg(1, REG_AVR_R24);
+
+    // Vérifier si `ret_var` est lu après l'appel avant d'être écrasé
+    bool ret_used = false;
+    if (ret_var.size > 0) {
+        for (size_t j = call_idx + 3; j < blk->ir.count; j++) {
+            const OPERATION *op = &blk->ir.data[j];
+            if (op->op == UOP_NOP) continue;
+            if (same_var(op->in0, ret_var) || same_var(op->in1, ret_var)) { ret_used = true; break; }
+            if (same_var(op->out, ret_var)) break;
+        }
+    }
+
+    if (ret_used) {
+        print_c_var(ret_var, arch);
+        printf(" = ");
+    }
+
+    // 2. Nom de la fonction appelée
+    if (jmp_op->in0.space == SPACE_CONST) {
+        const char *callee = find_symbol_name(syms, sec_idx, jmp_op->in0.data);
+        if (callee) printf("%s(", callee);
+        else        printf("sub_%04llx(", (unsigned long long)jmp_op->in0.data);
+    } else {
+        printf("((void (*)(void))");
+        print_c_expr(jmp_op->in0, blk, call_idx + 2, arch, true);
+        printf(")(");
+    }
+
+    // 3. Collecter les registres d'arguments ABI écrits dans ce bloc avant l'appel
+    // 3. Collecter les registres d'arguments ABI écrits dans ce bloc avant l'appel
+    uint16_t abi_regs[4] = {0};
+    int abi_count = 0;
+    if (arch.reg_base == REG_RAX) {
+        abi_regs[0] = REG_ECX; abi_regs[1] = REG_EDX; abi_regs[2] = REG_R8D; abi_regs[3] = REG_R9D;
+        abi_count = 4;
+    } else if (arch.reg_base == REG_D0) {
+        abi_regs[0] = REG_D0; abi_regs[1] = REG_D1; abi_regs[2] = REG_A0; abi_regs[3] = REG_A1;
+        abi_count = 4;
+    } else if (arch.reg_base == REG_6502_X) {
+        abi_regs[0] = REG_6502_A; abi_regs[1] = REG_6502_X; abi_regs[2] = REG_6502_Y;
+        abi_count = 3;
+    }
+
+    int printed_args = 0;
+    uint8_t arg_size = (arch.reg_base == REG_6502_X) ? 1 : 4;
+    for (int r = 0; r < abi_count; r++) {
+        VARIABLE arg_v = var_reg(arg_size, abi_regs[r]);
+        int def_arg = find_last_def(&blk->ir, arg_v, (int)call_idx);
+        if (def_arg >= 0) {
+            if (printed_args++ > 0) printf(", ");
+            print_c_var(arg_v, arch);
+        }
+    }
+    printf(");\n");
+}
+
 static void print_c_block_replied(const BasicBlock *blk, int indent, ARCH_LIFT_INFO arch,
             const SymbolVec *syms, uint16_t sec_idx) {
     for (size_t i = 0; i < blk->ir.count; i++) {
@@ -2826,22 +2686,12 @@ static void print_c_block_replied(const BasicBlock *blk, int indent, ARCH_LIFT_I
         }
 
         // Détection universelle du motif CALL : sp -= ptr_size; *(sp) = ret_addr; JMP target
+        // Détection universelle du motif CALL : sp -= ptr_size; *(sp) = ret_addr; JMP target
         if (op->op == UOP_SUB && i + 2 < blk->ir.count &&
             blk->ir.data[i + 1].op == UOP_STORE &&
             blk->ir.data[i + 2].op == UOP_JMP) {
-            const OPERATION *jmp_op = &blk->ir.data[i + 2];
             print_indent(indent);
-
-            if (jmp_op->in0.space == SPACE_CONST) {
-                const char *callee = find_symbol_name(syms, sec_idx, jmp_op->in0.data);
-                if (callee) printf("%s();\n", callee);
-                else        printf("sub_%04llx();\n", (unsigned long long)jmp_op->in0.data);
-            } else {
-                // Appel indirect via registre ou pointeur (ex: call rax / jsr (a0))
-                printf("((void (*)(void))");
-                print_c_expr(jmp_op->in0, blk, i + 2, arch, fold_temps);
-                printf(")();\n");
-            }
+            print_c_call(blk, i, arch, syms, sec_idx);
             i += 2;
             continue;
         }
@@ -2873,16 +2723,18 @@ static void print_c_block_replied(const BasicBlock *blk, int indent, ARCH_LIFT_I
                 print_c_expr(op->in0, blk, i, arch, fold_temps); printf(";\n");
                 break;
             case UOP_LOAD:
-                print_c_var(op->out, arch); printf(" = *(uint%u_t *)", op->out.size * 8);
-                print_c_expr(op->in0, blk, i, arch, fold_temps); printf(";\n");
+                print_c_var(op->out, arch); printf(" = ");
+                print_c_deref(op->out.size, op->in0, blk, i, arch, fold_temps);
+                printf(";\n");
                 break;
-            case UOP_STORE:
-                printf("*(uint%u_t *)", op->in1.size * 8);
-                print_c_expr(op->in0, blk, i, arch, fold_temps);
+            case UOP_STORE: {
+                uint8_t st_size = (op->in1.size > 0) ? op->in1.size : ((op->out.size > 0) ? op->out.size : 2);
+                print_c_deref(st_size, op->in0, blk, i, arch, fold_temps);
                 printf(" = ");
                 print_c_expr(op->in1, blk, i, arch, fold_temps);
                 printf(";\n");
                 break;
+            }
             case UOP_ADD: case UOP_SUB: case UOP_MUL: case UOP_DIV:
             case UOP_AND: case UOP_OR:  case UOP_XOR: case UOP_SHL: case UOP_SHR: {
                 const char *sym = (op->op == UOP_ADD) ? "+" : (op->op == UOP_SUB) ? "-" :
@@ -2996,13 +2848,21 @@ void print_c_ast(const BlockList *blocks, const Region *reg, ARCH_LIFT_INFO arch
         case REG_IF:
             print_indent(indent);
             printf("if (");
-            print_c_cond(reg->cond_op, reg->negate_cond,arch);
+            if (reg->logic_op != 0) {
+                printf("(");
+                print_c_cond(reg->cond_op, reg->negate_cond, arch);
+                printf(reg->logic_op == 1 ? ") && (" : ") || (");
+                print_c_cond(reg->cond_op2, reg->negate_cond2, arch);
+                printf(")");
+            } else {
+                print_c_cond(reg->cond_op, reg->negate_cond, arch);
+            }
             printf(") {\n");
-            print_c_ast(blocks, reg->left, arch, indent + 1,syms,sec_idx);
+            print_c_ast(blocks, reg->left, arch, indent + 1, syms, sec_idx);
             print_indent(indent);
             if (reg->right) {
                 printf("} else {\n");
-                print_c_ast(blocks, reg->right, arch, indent + 1,syms,sec_idx);
+                print_c_ast(blocks, reg->right, arch, indent + 1, syms, sec_idx);
                 print_indent(indent);
             }
             printf("}\n");
@@ -3027,6 +2887,29 @@ void print_c_ast(const BlockList *blocks, const Region *reg, ARCH_LIFT_INFO arch
             print_indent(indent);
             printf("}\n");
             break;
+        
+        case REG_SWITCH:
+         print_indent(indent);
+         printf("switch (");
+         print_c_var(reg->switch_var, arch);
+         printf(") {\n");
+         for (int c = 0; c < reg->case_count; c++) {
+             print_indent(indent + 1);
+             printf("case %d:\n", c);
+             print_c_ast(blocks, reg->case_regions[c], arch, indent + 2, syms, sec_idx);
+             print_indent(indent + 2);
+             printf("break;\n");
+         }
+         if (reg->default_reg) {
+             print_indent(indent + 1);
+             printf("default:\n");
+             print_c_ast(blocks, reg->default_reg, arch, indent + 2, syms, sec_idx);
+             print_indent(indent + 2);
+             printf("break;\n");
+         }
+         print_indent(indent);
+         printf("}\n");
+         break;
     }
 }
 
@@ -3045,46 +2928,197 @@ static void free_cfg(BlockList *cfg) {
     vec_free(cfg);
 }
 
-void print_section_disasmV2(const LECTURE_HEAD *head, const uint8_t *sec_bytes, const SECTION *section, uint16_t sec_idx,
-                            const RelocVec *tr, const InstructionVec *ivec, const SymbolVec *syms,
-                            const INSTRUCTION_DEF *lexicon) {
-    (void)sec_bytes;
-    (void)tr;
-    AddrVec labels = {0};
-    collect_labels(ivec, section, sec_idx, syms, &labels);
+// Helper : collecte toutes les adresses cibles d'un appel de sous-routine (bsr, jsr, call, rcall)
+static void collect_call_targets(const InstructionVec *ivec, const SECTION *section, AddrVec *call_targets) {
+    for (size_t i = section->depart; i < ivec->count; i++) {
+        const INSTRUCTION *ins = &ivec->data[i];
+        if (i > section->depart && ins->address == 0) break;
 
-    size_t cur_fn_start = section->depart;
-    const char *cur_fn_name = NULL;
+        if (ins->opcode == UOP_CALL) {
+            const OPERAND *op0 = &ins->ops[0];
+            if ((op0->type == OPER_ADDR || op0->type == OPER_IMM) && op0->val > 0) {
+                uint64_t target = (uint64_t)op0->val;
+                if (!has_label(call_targets, target)) {
+                    vec_push(call_targets, target);
+                }
+            }
+        }
+    }
+}
 
-    for (size_t i = section->depart; i <= ivec->count; i++) {
-        bool is_end = (i == ivec->count) || (i > section->depart && ivec->data[i].address == 0);
-        const char *raw_sym = (!is_end) ? find_symbol_name(syms, sec_idx, ivec->data[i].address) : NULL;
+// Élimine les écritures de registres immédiatement écrasées dans le même bloc sans être lues
+void eliminate_dead_reg_writes(Instructions *ir, ARCH_LIFT_INFO arch) {
+    if (!ir || ir->count == 0) return;
 
-        // Un symbole démarre une nouvelle fonction uniquement s'il n'est pas un label interne ni une donnée locale
-        bool is_new_func = false;
-        if (raw_sym != NULL) {
-       
-                                  bool is_local_label = (*raw_sym == '.') ||
-                      has_label(&labels, ivec->data[i].address) ||
-                      (strncmp(raw_sym, "local_", 6) == 0) ||
-                      (strncmp(raw_sym, "_loop", 5) == 0) ||
-                      (strncmp(raw_sym, "_skip", 5) == 0);
-            if (!is_local_label || i == section->depart) {
-                is_new_func = true;
+    for (int i = (int)ir->count - 1; i >= 0; i--) {
+        OPERATION *op = &ir->data[i];
+        if (op->op == UOP_NOP || op->op == UOP_STORE || op->op == UOP_JMP || op->op == UOP_CBRANCH) {
+            continue;
+        }
+        if (op->out.space != SPACE_REG || is_any_flag(op->out)) continue;
+
+        // Ne jamais toucher au pointeur de pile (sp) ni au compteur ordinal (pc)
+        if (op->out.data == var_reg(arch.ptr_size, arch.sp_reg).data) continue;
+
+        bool read_before_overwrite = false;
+        bool overwritten = false;
+
+        for (size_t j = (size_t)i + 1; j < ir->count; j++) {
+            const OPERATION *next = &ir->data[j];
+            if (next->op == UOP_NOP) continue;
+
+            // Un saut ou un appel peut lire n'importe quel registre (arguments ABI / retour)
+            if (next->op == UOP_JMP || next->op == UOP_CBRANCH) {
+                read_before_overwrite = true;
+                break;
+            }
+
+            if (same_var(next->in0, op->out) || same_var(next->in1, op->out)) {
+                read_before_overwrite = true;
+                break;
+            }
+
+            // Si le même registre est complètement réécrit (sans être lu à cette ligne)
+            if (same_var(next->out, op->out)) {
+                overwritten = true;
+                break;
             }
         }
 
-        // Si on arrive à la fin de la section OU au début d'une nouvelle fonction,
-        // on décompile la fonction précédente !
+        if (overwritten && !read_before_overwrite) {
+            op->op = UOP_NOP;
+        }
+    }
+}
+
+// Affiche visuellement l'arbre binaire `Region` en ASCII dans la console
+void print_region_tree(const BlockList *blocks, const Region *reg, ARCH_LIFT_INFO arch, int depth) {
+    if (!reg) return;
+
+    // Indentation visuelle de l'arbre
+    for (int i = 0; i < depth; i++) {
+        printf(i == depth - 1 ? "  |-- " : "  |   ");
+    }
+
+    switch (reg->type) {
+        case REG_BLOCK: {
+            const BasicBlock *blk = &blocks->data[reg->block_idx];
+            printf("[BLOCK #%d] (0x%04llx..0x%04llx, %zu ops)\n",
+                   reg->block_idx,
+                   (unsigned long long)blk->start_addr,
+                   (unsigned long long)blk->end_addr,
+                   blk->ir.count);
+            break;
+        }
+        case REG_SEQ:
+            printf("[SEQ]\n");
+            print_region_tree(blocks, reg->left, arch, depth + 1);
+            print_region_tree(blocks, reg->right, arch, depth + 1);
+            break;
+
+        case REG_IF:
+            printf("[IF] (");
+            if (reg->logic_op != 0) {
+                printf("(");
+                print_c_cond(reg->cond_op, reg->negate_cond, arch);
+                printf(reg->logic_op == 1 ? ") && (" : ") || (");
+                print_c_cond(reg->cond_op2, reg->negate_cond2, arch);
+                printf(")");
+            } else {
+                print_c_cond(reg->cond_op, reg->negate_cond, arch);
+            }
+            printf(")\n");
+            if (reg->left)  print_region_tree(blocks, reg->left, arch, depth + 1);
+            if (reg->right) print_region_tree(blocks, reg->right, arch, depth + 1);
+            break;
+
+        case REG_WHILE:
+            printf("[WHILE] (");
+            print_c_cond(reg->cond_op, reg->negate_cond, arch);
+            printf(")\n");
+            print_region_tree(blocks, reg->left, arch, depth + 1);
+            break;
+
+        case REG_DO_WHILE:
+            printf("[DO_WHILE] (");
+            print_c_cond(reg->cond_op, reg->negate_cond, arch);
+            printf(")\n");
+            print_region_tree(blocks, reg->left, arch, depth + 1);
+            break;
+
+        case REG_SWITCH:
+            printf("[SWITCH] (");
+            print_c_var(reg->switch_var, arch);
+            printf(", %d cases)\n", reg->case_count);
+            for (int c = 0; c < reg->case_count; c++) {
+                print_region_tree(blocks, reg->case_regions[c], arch, depth + 1);
+            }
+            if (reg->default_reg) print_region_tree(blocks, reg->default_reg, arch, depth + 1);
+            break;
+    }
+}
+
+void print_section_disasmV2(const LECTURE_HEAD *head, const uint8_t *sec_bytes, const SECTION *section, uint16_t sec_idx,
+                            const RelocVec *tr, const InstructionVec *ivec, const SymbolVec *syms,
+                            const INSTRUCTION_DEF *lexicon) {
+    (void)tr;
+    AddrVec labels = {0};
+    AddrVec call_targets = {0};
+    collect_labels(ivec, section, sec_idx, syms, &labels);
+    collect_call_targets(ivec, section, &call_targets);
+
+    size_t cur_fn_start = section->depart;
+    const char *cur_fn_name = NULL;
+    char auto_name_buf[32];
+
+    for (size_t i = section->depart; i <= ivec->count; i++) {
+        bool is_end = (i == ivec->count) || (i > section->depart && ivec->data[i].address == 0);
+        uint64_t addr = (!is_end) ? ivec->data[i].address : 0;
+        const char *raw_sym = (!is_end) ? find_symbol_name(syms, sec_idx, addr) : NULL;
+
+        // 1. Déterminer si l'adresse courante est le début d'une nouvelle sous-routine
+        bool is_new_func = false;
+        const char *detected_name = NULL;
+
+        if (!is_end) {
+            if (raw_sym != NULL) {
+                bool is_local_label = (*raw_sym == '.') ||
+                                      (has_label(&labels, addr) && !has_label(&call_targets, addr)) ||
+                                      (strncmp(raw_sym, "local_", 6) == 0) ||
+                                      (strncmp(raw_sym, "_loop", 5) == 0) ||
+                                      (strncmp(raw_sym, "_skip", 5) == 0);
+                if (!is_local_label || i == section->depart) {
+                    is_new_func = true;
+                    detected_name = raw_sym;
+                }
+            } else if (has_label(&call_targets, addr)) {
+                is_new_func = true;
+                snprintf(auto_name_buf, sizeof(auto_name_buf), "sub_%04llx", (unsigned long long)addr);
+                detected_name = auto_name_buf;
+            }
+        }
+
+        // 2. Si fin de section OU nouvelle fonction, on décompile la fonction précédente
         if ((is_end || is_new_func) && cur_fn_name != NULL && i > cur_fn_start) {
-            BlockList cfg = build_cfg(&ivec->data[cur_fn_start], i - cur_fn_start, lexicon, head->ali);
+            size_t sec_end = (ivec->count > 0)
+                             ? (size_t)(ivec->data[ivec->count - 1].address + ivec->data[ivec->count - 1].size)
+                             : 0;
+            uint64_t sec_base = (ivec->count > section->depart)
+                                ? ivec->data[section->depart].address : 0;
+            bool is_be = (head->ali.reg_base == REG_D0);
+
+            BlockList cfg = build_cfg(&ivec->data[cur_fn_start], i - cur_fn_start, lexicon, head->ali,
+                                      sec_bytes, sec_end, sec_base, is_be);
             for (size_t b = 0; b < cfg.count; b++) {
+                simplify_flags(&cfg.data[b].ir);
+                eliminate_dead_reg_writes(&cfg.data[b].ir, head->ali);
                 simplify_flags(&cfg.data[b].ir);
             }
             bool *visited = calloc(cfg.count, sizeof(bool));
-            Region *ast = structure_cfg(&cfg, 0, -1, visited);
+            Region *ast = structure_cfg(&cfg, 0, -1, visited, 0);
             free(visited);
-
+            printf("\n// --- AST Tree: %s ---\n", cur_fn_name);
+            print_region_tree(&cfg, ast, head->ali, 0);
             printf("\n// --- Decompiled C: %s ---\n", cur_fn_name);
             if (head->ali.reg_base == REG_RAX) {
                 printf("int32_t %s(int32_t ecx, int32_t edx) {\n", cur_fn_name);
@@ -3102,132 +3136,28 @@ void print_section_disasmV2(const LECTURE_HEAD *head, const uint8_t *sec_bytes, 
 
         if (is_end) break;
 
-        const INSTRUCTION *ins = &ivec->data[i];
-
-        // 1. En-tête de fonction si nouveau point d'entrée (ou nom par défaut au début d'un .bin brut)
+        // 3. Ouvrir la nouvelle fonction (ou le point d'entrée initial)
         if (is_new_func || (i == section->depart && cur_fn_name == NULL)) {
             cur_fn_start = i;
-            cur_fn_name  = raw_sym ? raw_sym : "entry";
+            if (detected_name) {
+                static char current_fn_storage[64];
+                snprintf(current_fn_storage, sizeof(current_fn_storage), "%s", detected_name);
+                cur_fn_name = current_fn_storage;
+            } else {
+                cur_fn_name = "entry";
+            }
             printf("\n; =============== SUBROUTINE: %s ===============\n", cur_fn_name);
             printf("%s:\n", cur_fn_name);
         }
-        // 2. Sinon label local si un saut (ou symbole interne) pointe ici
-        else if (has_label(&labels, ins->address) || raw_sym != NULL) {
+        // 4. Sinon afficher un label local si un saut interne pointe ici
+        else if (has_label(&labels, addr) || raw_sym != NULL) {
             if (raw_sym) printf("%s:\n", raw_sym);
-            else         printf("loc_%04llx:\n", (unsigned long long)ins->address);
+            else         printf("loc_%04llx:\n", (unsigned long long)addr);
         }
     }
 
+    vec_free(&call_targets);
     vec_free(&labels);
-}
-
-
-void print_section_disasm(const LECTURE_HEAD *head, const uint8_t *sec_bytes, const SECTION *section, uint16_t sec_idx,
-                          const RelocVec *tr, const InstructionVec *ivec, const SymbolVec *syms,
-                          const INSTRUCTION_DEF *lexicon) {
-    AddrVec labels = {0};
-    Instructions ir = {0};
-    collect_labels(ivec, section, sec_idx, syms, &labels);
-
-    for (size_t i = section->depart; i < ivec->count; i++) {
-        const INSTRUCTION *ins = &ivec->data[i];
-        if (i > section->depart && ins->address == 0) break;
-
-        // 1. En-tête de fonction si un symbole pointe ici
-        const char *fn_name = find_symbol_name(syms, sec_idx, ins->address);
-        if (fn_name) {
-            printf("\n; =============== SUBROUTINE: %s ===============\n", fn_name);
-            printf("%s:\n", fn_name);
-        }
-        // 2. Sinon label local si un saut pointe ici
-        else if (has_label(&labels, ins->address)) {
-            printf("loc_%04llx:\n", (unsigned long long)ins->address);
-        }
-
-        // Colonne 1 : Adresse
-        printf("  0x%04llx:  ", (unsigned long long)ins->address);
-
-        // Colonne 2 : Octets hexa bruts
-        for (uint8_t b = 0; b < 8; b++) {
-            if (b < ins->size) printf("%02X ", *(sec_bytes + ins->address + b));
-            else               printf("   ");
-        }
-
-        // Colonne 3 : Mnémonique (depuis le lexique) + Opérandes résolus
-        bool known = (ins->def_idx != DEF_UNKNOWN && lexicon != NULL);
-        const char *mnem = known ? (lexicon + ins->def_idx)->name : "db";
-        bool is_target = is_branch_or_call(ins->opcode);
-
-        int col3_len = printf("  %-6s ", mnem);
-
-        const RELOCATOR *rel = find_reloc_in_ins(tr, sec_idx, ins);
-
-        int printed_ops = 0;
-        bool swap_display = (lexicon == LEXICON_M68K && (ins->ops + 1)->type != OPER_NONE);
-        for (int k = 0; k < MAX_OPERANDS; k++) {
-            int idx = (swap_display && k < 2) ? (1 - k) : k;
-            const OPERAND *op = ins->ops + idx;
-            if (op->type == OPER_NONE) break;
-            if (op->implicit) continue; 
-            if (printed_ops++ > 0) col3_len += printf(", ");
-
-            if (rel && op->type == OPER_ADDR) {
-                const char *rsym = find_symbol_name(syms, rel->dst_section, (uint64_t)op->val);
-                if (rsym) col3_len += printf("%s", rsym);
-                else      col3_len += printf("sec%u+0x%llx", rel->dst_section, (unsigned long long)op->val);
-            } else {
-                col3_len += print_operand_resolved(op, is_target, sec_idx, syms, &labels);
-            }
-        }
-
-        
-        // 2. On complète jusqu'à la colonne 32 (par exemple) avec des espaces avant le ';'
-        if (known && *(lexicon + ins->def_idx)->info != '\0') {
-        int pad = (col3_len < 32) ? (32 - col3_len) : 2;
-        printf("%*s; %s", pad, "", (lexicon + ins->def_idx)->info);
-        }
-
-        printf("\n");
-        // Génération et affichage des micro-opérations (IR / P-Code)
-       
-        ARCH_LIFT_INFO arch = head->ali;
-        ir.count = 0; // On remet le compteur à zéro sans réallouer
-        lift_instruction(ins, lexicon, arch, &ir);
-        print_ir(&ir,head->ali);
-        
-    }
-
-    vec_free(&ir);
-    vec_free(&labels);
-}
-/// @brief 
-/// @param raw_code 
-/// @param vec 
-void print_ir_vector(const uint8_t *raw_code, const InstructionVec *vec) {
-    for (size_t i = 0; i < vec->count; i++) {
-        const INSTRUCTION *ins = &vec->data[i];
-
-        // Colonne 1 : Adresse
-        printf("0x%04llx:  ", (unsigned long long)ins->address);
-
-        // Colonne 2 : Octets hexa bruts
-        for (uint8_t b = 0; b < 8; b++) {
-            if (b < ins->size) printf("%02X ", raw_code[ins->address + b]);
-            else               printf("   ");
-        }
-
-        // Colonne 3 : Mnémonique + Opérandes
-        printf("  %s", MNEMONIC_NAMES[ins->opcode]);
-        if (ins->ops[OP_DST].type != OPER_NONE) {
-            printf(" ");
-            print_operand(&ins->ops[OP_DST]);
-        }
-        if (ins->ops[OP_SRC].type != OPER_NONE) {
-            printf(", ");
-            print_operand(&ins->ops[OP_SRC]);
-        }
-        printf("\n");
-    }
 }
 
 /// @brief Fais la liste de tous les symboles
@@ -4297,10 +4227,12 @@ const char *arch_name(ArchType a) {
         default:          return "Inconnue";
     }
 }
-
+void mg_test_vulkan(void);
 int main(void) {
     
-    FILE *f = fopen("main68k.o", "rb");
+    
+    mg_test_vulkan();
+    FILE *f = fopen("arch/test_structures.obj", "rb");
     if (!f){ printf("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!MAUVAIS NOM!!!!!!!!!!!!!!!!!!!!!!!!"); return 1;
                     }
 
