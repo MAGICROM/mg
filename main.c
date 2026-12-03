@@ -4228,10 +4228,9 @@ const char *arch_name(ArchType a) {
     }
 }
 void mg_test_vulkan(void);
-int main(void) {
-    
-    
-    mg_test_vulkan();
+void mg_ex_main(void)
+{
+
     FILE *f = fopen("arch/test_structures.obj", "rb");
     if (!f){ printf("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!MAUVAIS NOM!!!!!!!!!!!!!!!!!!!!!!!!"); return 1;
                     }
@@ -4329,7 +4328,7 @@ int main(void) {
     //print_ir_vector(code, &vec);
 
     free(buf);
-    free(vec.data);
+   
     vec_free(&table_de_rellocation);
     vec_free(&symbols);
     vec_free(&sections);
@@ -4347,4 +4346,10 @@ int main(void) {
 
     
     return 0;
+}
+
+int main(void) {
+    mg_test_vulkan();
+    
+   
 }

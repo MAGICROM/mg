@@ -1,34 +1,63 @@
 // mg_gui.cpp
+// mg_gui.cpp
 #include <windows.h>
 #include <vulkan/vulkan.h>
 #include "mg_gui.h"
+#include "mp_thread.h"
 #include "imgui.h"
 #include "imgui_impl_win32.h"
 #include "imgui_impl_vulkan.h"
+#include "mg_interface.h"
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
+static mp_mutex_t g_imgui_mtx;
+static volatile bool g_imgui_initialized = false;
+static volatile bool g_imgui_ready = false;
+
 extern "C" {
 
-// --- WIN32 ---
+// --- WIN32 (Thread Windows) ---
 long long mg_gui_wndproc(void* hwnd, unsigned int msg, unsigned long long wParam, long long lParam) {
-    return ImGui_ImplWin32_WndProcHandler((HWND)hwnd, (UINT)msg, (WPARAM)wParam, (LPARAM)lParam);
+    if (!g_imgui_ready) return 0; // Ne rien faire tant que Vulkan n'a pas fini d'initialiser ImGui
+
+    mp_mutex_lock(&g_imgui_mtx);
+    LRESULT res = ImGui_ImplWin32_WndProcHandler((HWND)hwnd, (UINT)msg, (WPARAM)wParam, (LPARAM)lParam);
+    mp_mutex_unlock(&g_imgui_mtx);
+    return res;
 }
 
 void mg_gui_init_win32(void* hwnd) {
+    if (!g_imgui_initialized) {
+        mp_mutex_init(&g_imgui_mtx);
+        g_imgui_initialized = true;
+    }
+
+    mp_mutex_lock(&g_imgui_mtx);
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGui::StyleColorsDark();
     ImGui_ImplWin32_Init((HWND)hwnd);
+    mp_mutex_unlock(&g_imgui_mtx);
 }
 
 void mg_gui_shutdown_win32(void) {
+    if (!g_imgui_initialized) return;
+
+    mp_mutex_lock(&g_imgui_mtx);
+    g_imgui_ready = false;
     ImGui_ImplWin32_Shutdown();
     ImGui::DestroyContext();
+    mp_mutex_unlock(&g_imgui_mtx);
+
+    mp_mutex_destroy(&g_imgui_mtx);
+    g_imgui_initialized = false;
 }
 
-// --- VULKAN ---
+// --- VULKAN (Thread TV) ---
 void mg_gui_init_vulkan(const mg_gui_vk_info* info) {
+    mp_mutex_lock(&g_imgui_mtx);
+
     ImGui_ImplVulkan_InitInfo init_info = {};
     init_info.Instance = info->instance;
     init_info.PhysicalDevice = info->physical_device;
@@ -39,7 +68,6 @@ void mg_gui_init_vulkan(const mg_gui_vk_info* info) {
     init_info.MinImageCount = info->image_count;
     init_info.ImageCount = info->image_count;
 
-    // Nouvelle structure PipelineInfoMain (ImGui 1.91.9+)
     init_info.PipelineInfoMain.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
     init_info.UseDynamicRendering = true;
     init_info.PipelineInfoMain.PipelineRenderingCreateInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR;
@@ -47,26 +75,66 @@ void mg_gui_init_vulkan(const mg_gui_vk_info* info) {
     init_info.PipelineInfoMain.PipelineRenderingCreateInfo.pColorAttachmentFormats = &info->swapchain_format;
 
     ImGui_ImplVulkan_Init(&init_info);
+    g_imgui_ready = true; // Les 2 backends (Win32 + Vulkan) sont prêts !
+
+    mp_mutex_unlock(&g_imgui_mtx);
 }
 
-void mg_gui_render(VkCommandBuffer cmd) {
-    ImGui::Render();
-    ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cmd);
-}
-
-void mg_gui_shutdown_vulkan(void) {
-    ImGui_ImplVulkan_Shutdown();
-}
-
-// --- COMMUN ---
 void mg_gui_new_frame(void) {
+    if (!g_imgui_ready) return;
+
+    mp_mutex_lock(&g_imgui_mtx);
     ImGui_ImplVulkan_NewFrame();
     ImGui_ImplWin32_NewFrame();
     ImGui::NewFrame();
+    mp_mutex_unlock(&g_imgui_mtx);
 }
 
 void mg_gui_draw_ui(void) {
+    if (!g_imgui_ready) return;
+
+    mp_mutex_lock(&g_imgui_mtx);
+    sn_Interface* ifc = mg_get();
+
+    if (ImGui::Begin("Moniteur Entrées & Horloge")) {
+        ImGui::Text("FPS : %.1f (dt: %.3f ms)", ifc->fps, ifc->delta_time * 1000.0);
+        ImGui::Separator();
+        ImGui::Text("Souris HID Delta : (%ld, %ld)", ifc->mdX, ifc->mdY);
+        ImGui::Text("Souris Rad       : (%.2f, %.2f)", ifc->radX, ifc->radY);
+        ImGui::Text("Molette          : %d (Zoom: %.2f)", ifc->wheelDelta, ifc->base);
+        ImGui::Text("Boutons Souris   : G:%d  D:%d  M:%d",
+            ifc->MouseBt[0].pressed, ifc->MouseBt[1].pressed, ifc->MouseBt[2].pressed);
+
+        ImGui::Separator();
+        ImGui::Text("Touches actives (MakeCode) :");
+        for (int i = 0; i < 256; i++) {
+            if (ifc->Keys[i].pressed) {
+                ImGui::SameLine();
+                ImGui::Text("[0x%02X]", i);
+            }
+        }
+    }
+    ImGui::End();
     ImGui::ShowDemoWindow();
+    mp_mutex_unlock(&g_imgui_mtx);
+}
+
+void mg_gui_render(VkCommandBuffer cmd) {
+    if (!g_imgui_ready) return;
+
+    mp_mutex_lock(&g_imgui_mtx);
+    ImGui::Render();
+    ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cmd);
+    mp_mutex_unlock(&g_imgui_mtx);
+}
+
+void mg_gui_shutdown_vulkan(void) {
+    if (!g_imgui_initialized) return;
+
+    mp_mutex_lock(&g_imgui_mtx);
+    g_imgui_ready = false;
+    ImGui_ImplVulkan_Shutdown();
+    mp_mutex_unlock(&g_imgui_mtx);
 }
 
 } // extern "C"

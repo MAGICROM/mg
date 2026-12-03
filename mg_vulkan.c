@@ -1,8 +1,11 @@
 #include "mg_vulkan.h"
 #include "mg_gui.h"
+#include "mg_interface.h"
+
 mg_vulkan V = {0};
 mg_swapchain Vswapchain;
 mg_frame Vframe;
+
 // ============================================================================
 // 1. OUVERTURE DE L'INSTANCE (MULTIPLATEFORME)
 // ============================================================================
@@ -358,8 +361,10 @@ void mg_vulkan_startup(uint32_t w,uint32_t h)
     mg_init_imgui_vulkan(v, &Vswapchain);
 }
 
+sn_Interface *pifc;
 void mg_vulkan_next_frame(uint32_t win_width, uint32_t win_height)
 {
+    pifc = mg_tick();
     mg_vulkan* v = &V;
     mg_swapchain* sc = &Vswapchain;
 
