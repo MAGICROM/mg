@@ -30,3 +30,17 @@ typedef struct {
 VkPipeline mg_pipeline_create(VkDevice device, const mg_pipeline_desc* desc);
 
 #endif // MG_PIPELINE_H
+
+/*
+Grâce à tes 4 modules (mg_gpu_heap -> mg_frame_ring -> mg_layout -> mg_pipeline), 
+toute la complexité de Vulkan disparaît derrière une API C aussi courte que DirectX :
+
+mg_pipeline_desc desc = {
+    .layout = &tvLayout,
+    .vertShader = vertMod,
+    .fragShader = fragMod,
+    .colorFormat = sc->swapchainFormat,
+    .enableBlend = true
+};
+VkPipeline tvPipeline = mg_pipeline_create(v->device, &desc);
+*/

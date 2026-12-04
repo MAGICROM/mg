@@ -62,3 +62,25 @@ static inline void mg_layout_bind(
 void mg_layout_destroy(VkDevice device, mg_shader_layout* layout);
 
 #endif // MG_LAYOUT_H
+
+/*
+
+// 1. Déclaration de l'interface du shader
+mg_layout_slot tvSlots[] = {
+    { .binding = 0, .type = MG_SLOT_DYNAMIC_UBO, .stages = VK_SHADER_STAGE_FRAGMENT_BIT, .uboStructSize = sizeof(CrtParamsUBO) },
+    { .binding = 1, .type = MG_SLOT_TEXTURE_2D,  .stages = VK_SHADER_STAGE_FRAGMENT_BIT, .imageView = VramGPU.imageView, .sampler = VramGPU.sampler }
+};
+
+mg_shader_layout tvLayout;
+mg_layout_build(v->device, v->imguiPool, &v->frameRing, tvSlots, 2, sizeof(QuadPushConstants), VK_SHADER_STAGE_VERTEX_BIT, &tvLayout);
+
+// 2. À chaque frame : cast UBO + bind en 3 lignes !
+uint32_t uboOffset = 0;
+CrtParamsUBO* crt = MG_RING_PUSH_UBO(&v->frameRing, CrtParamsUBO, &uboOffset);
+crt->scanlineIntensity = 0.35f;
+crt->curvature = 0.12f;
+
+mg_layout_bind(cmd, &tvLayout, &uboOffset);
+vkCmdDraw(cmd, 6, 1, 0, 0);
+
+*/

@@ -1,6 +1,9 @@
 #include "mg_vulkan.h"
 #include "mg_gui.h"
 #include "mg_interface.h"
+#include "mg_frame_ring.h"
+#include "mg_ram.h"
+
 
 mg_vulkan V = {0};
 mg_swapchain Vswapchain;
@@ -280,14 +283,8 @@ void mg_create_swapchain(mg_vulkan* v, mg_swapchain* sc, uint32_t width, uint32_
         };
         vkCreateImageView(v->device, &viewInfo, nullptr, &sc->swapchainImageViews[i]);
     }
-
-    if (sc->imageAvailableSem == VK_NULL_HANDLE) {
-        VkSemaphoreCreateInfo semInfo = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
-        vkCreateSemaphore(v->device, &semInfo, nullptr, &sc->imageAvailableSem);
-
-vkCreateSemaphore(v->device, &semInfo, nullptr, &sc->renderFinishedSem);
 }
-}
+
 void mg_init_frame(mg_vulkan* v, mg_frame* fr)
 {
     memset(fr, 0, sizeof(mg_frame));
@@ -299,6 +296,44 @@ void mg_init_frame(mg_vulkan* v, mg_frame* fr)
     };
     vkAllocateCommandBuffers(v->device, &allocInfo, &fr->commandBuffer);
 }
+
+void mg_init_frames(mg_vulkan* v) {
+    // 1. Allocation des 2 CommandBuffers d'un seul coup
+    VkCommandBuffer cmds[MAX_FRAMES_IN_FLIGHT];
+    VkCommandBufferAllocateInfo cmdAllocInfo = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = v->commandPool,
+        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        .commandBufferCount = MAX_FRAMES_IN_FLIGHT
+    };
+    vkAllocateCommandBuffers(v->device, &cmdAllocInfo, cmds);
+
+    // 2. Création des Sémaphores et Fences pour chaque frame
+    VkSemaphoreCreateInfo semInfo = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+    VkFenceCreateInfo fenceInfo = {
+        .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+        // IMPORTANT : SIGNALED dès le départ pour que la 1ère frame ne bloque pas sur vkWaitForFences !
+        .flags = VK_FENCE_CREATE_SIGNALED_BIT
+    };
+
+    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
+        v->frames[i].commandBuffer = cmds[i];
+        vkCreateSemaphore(v->device, &semInfo, NULL, &v->frames[i].imageAvailableSem);
+        vkCreateSemaphore(v->device, &semInfo, NULL, &v->frames[i].renderFinishedSem);
+        vkCreateFence(v->device, &fenceInfo, NULL, &v->frames[i].inFlightFence);
+    }
+    v->currentFrame = 0;
+}
+
+void mg_destroy_frames(mg_vulkan* v) {
+    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
+        if (v->frames[i].inFlightFence)     vkDestroyFence(v->device, v->frames[i].inFlightFence, NULL);
+        if (v->frames[i].renderFinishedSem) vkDestroySemaphore(v->device, v->frames[i].renderFinishedSem, NULL);
+        if (v->frames[i].imageAvailableSem) vkDestroySemaphore(v->device, v->frames[i].imageAvailableSem, NULL);
+    }
+    // Note : Les CommandBuffers sont automatiquement libérés lors de vkDestroyCommandPool
+}
+
 // ============================================================================
 // 5. NETTOYAGE
 // ============================================================================
@@ -306,8 +341,6 @@ void mg_destroy_swapchain(mg_swapchain* sc)
 {
     if (!sc || sc->device == VK_NULL_HANDLE) return;
     vkDeviceWaitIdle(sc->device);
-    if (sc->renderFinishedSem) vkDestroySemaphore(sc->device, sc->renderFinishedSem, nullptr);
-    if (sc->imageAvailableSem) vkDestroySemaphore(sc->device, sc->imageAvailableSem, nullptr);
     for (uint32_t i = 0; i < sc->imageCount; i++) {
     vkDestroyImageView(sc->device, sc->swapchainImageViews[i], nullptr);
     }
@@ -319,6 +352,7 @@ void mg_destroy_swapchain(mg_swapchain* sc)
 
 void mg_close_vulkan(void)
 {
+    mg_destroy_frames(&V);
     mg_destroy_swapchain(&Vswapchain);
     
     mg_vulkan* v = &V;
@@ -353,18 +387,592 @@ void mg_close_vulkan(void)
     memset(v, 0, sizeof(mg_vulkan));
 }
 
+void mg_tv_init(mg_vulkan* v, VkFormat swapchainFormat);
 void mg_vulkan_startup(uint32_t w,uint32_t h)
 {
     mg_vulkan* v = &V;
     mg_create_swapchain(v,&Vswapchain,w,h);
     mg_init_frame(v,&Vframe);
     mg_init_imgui_vulkan(v, &Vswapchain);
+    mg_init_frames(v);
+    mg_tv_init(v, Vswapchain.swapchainFormat);
 }
 
-sn_Interface *pifc;
-void mg_vulkan_next_frame(uint32_t win_width, uint32_t win_height)
+sn_Interface *pinterface;
+typedef struct {
+    float pos[2];   // wfX, wfY
+    float scale[2]; // aspectH, aspectV
+} QuadPushConstants;
+
+typedef struct {
+    VkDescriptorSetLayout descSetLayout;
+    VkDescriptorSet descSet;
+    VkPipelineLayout pipelineLayout;
+    VkPipeline pipeline;
+} mg_quad_pipeline;
+
+void mg_create_depth_buffer(mg_vulkan* v, mg_swapchain* sc) {
+    sc->depthFormat = VK_FORMAT_D32_SFLOAT; // Format float 32 bits standard supporté partout
+
+    // 1. Création de la VkImage de profondeur
+    VkImageCreateInfo imgInfo = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .imageType = VK_IMAGE_TYPE_2D,
+        .format = sc->depthFormat,
+        .extent = { sc->swapchainExtent.width, sc->swapchainExtent.height, 1 },
+        .mipLevels = 1,
+        .arrayLayers = 1,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED
+    };
+    vkCreateImage(v->device, &imgInfo, NULL, &sc->depthImage);
+
+    // 2. Liaison mémoire dans ton tas VRAM dédié au redimensionnement (ou allocation dédiée)
+    mg_heap_bind_image(&v->swapchainDepthHeap, sc->depthImage, NULL);
+
+    // 3. Création de la VkImageView (Aspect = DEPTH_BIT)
+    VkImageViewCreateInfo viewInfo = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+        .image = sc->depthImage,
+        .viewType = VK_IMAGE_VIEW_TYPE_2D,
+        .format = sc->depthFormat,
+        .subresourceRange = {
+            .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT, // <-- Important : DEPTH_BIT et non COLOR_BIT
+            .baseMipLevel = 0,
+            .levelCount = 1,
+            .baseArrayLayer = 0,
+            .layerCount = 1
+        }
+    };
+    vkCreateImageView(v->device, &viewInfo, NULL, &sc->depthImageView);
+}
+
+void mg_destroy_depth_buffer(mg_vulkan* v, mg_swapchain* sc) {
+    if (sc->depthImageView) vkDestroyImageView(v->device, sc->depthImageView, NULL);
+    if (sc->depthImage) vkDestroyImage(v->device, sc->depthImage, NULL);
+    mg_heap_reset(&v->swapchainDepthHeap); // Remet l'offset du tas à 0 pour la prochaine taille !
+    sc->depthImageView = VK_NULL_HANDLE;
+    sc->depthImage = VK_NULL_HANDLE;
+}
+
+static void mg_immediate_submit(mg_vulkan* v, void (*record_fn)(VkCommandBuffer cmd, void* userData), void* userData) {
+    VkCommandBufferAllocateInfo allocInfo = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        .commandPool = v->commandPool,
+        .commandBufferCount = 1
+    };
+    VkCommandBuffer cmd;
+    vkAllocateCommandBuffers(v->device, &allocInfo, &cmd);
+
+    VkCommandBufferBeginInfo beginInfo = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
+    };
+    vkBeginCommandBuffer(cmd, &beginInfo);
+    
+    record_fn(cmd, userData); // Enregistre la copie (Buffer ou Image)
+    
+    vkEndCommandBuffer(cmd);
+
+    VkCommandBufferSubmitInfo cmdInfo = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+        .commandBuffer = cmd
+    };
+    VkSubmitInfo2 submitInfo = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+        .commandBufferInfoCount = 1,
+        .pCommandBufferInfos = &cmdInfo
+    };
+
+    vkQueueSubmit2(v->graphicsQueue, 1, &submitInfo, VK_NULL_HANDLE);
+    vkQueueWaitIdle(v->graphicsQueue); // Attente uniquement au chargement initial !
+
+    vkFreeCommandBuffers(v->device, v->commandPool, 1, &cmd);
+}
+
+static void record_buffer_copy(VkCommandBuffer cmd, void* userData) {
+    BufferCopyCtx* ctx = (BufferCopyCtx*)userData;
+    VkBufferCopy region = { .srcOffset = 0, .dstOffset = 0, .size = ctx->size };
+    vkCmdCopyBuffer(cmd, ctx->src, ctx->dst, 1, &region);
+}
+
+// Crée un Vertex/Index Buffer en VRAM rapide et y copie les données CPU
+bool mg_vram_create_buffer(mg_vulkan* v, const void* data, VkDeviceSize size,
+                           VkBufferUsageFlags usage, VkBuffer* outVramBuffer) {
+    // 1. Créer le buffer final dans la VRAM rapide (DEVICE_LOCAL)
+    if (!mg_heap_create_buffer(&v->vramHeap, size, usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                               outVramBuffer, NULL, NULL)) {
+        return false;
+    }
+
+    // 2. Créer un buffer temporaire de staging dans le tas partagé CPU->GPU
+    VkBuffer stagingBuf;
+    void* mapped = NULL;
+    // (Note : On utilise un tas de staging dédié aux chargements pour ne pas toucher au frameRing)
+    if (!mg_heap_create_buffer(&v->stagingLoadHeap, size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                               &stagingBuf, NULL, &mapped)) {
+        return false;
+    }
+
+    // 3. Copie CPU -> Staging -> VRAM GPU
+    memcpy(mapped, data, (size_t)size);
+
+    BufferCopyCtx ctx = { .src = stagingBuf, .dst = *outVramBuffer, .size = size };
+    mg_immediate_submit(v, record_buffer_copy, &ctx);
+
+    // 4. Nettoyage immédiat du staging temporaire !
+    vkDestroyBuffer(v->device, stagingBuf, NULL);
+    mg_heap_reset(&v->stagingLoadHeap);
+    return true;
+}
+
+static void record_image_copy(VkCommandBuffer cmd, void* userData) {
+    ImageCopyCtx* ctx = (ImageCopyCtx*)userData;
+
+    // A. Transition UNDEFINED -> TRANSFER_DST_OPTIMAL
+    VkImageMemoryBarrier2 toTransfer = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+        .srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+        .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+        .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        .image = ctx->dstImage,
+        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 }
+    };
+    VkDependencyInfo dep1 = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &toTransfer };
+    vkCmdPipelineBarrier2(cmd, &dep1);
+
+    // B. Copie Staging Buffer -> Texture VRAM
+    VkBufferImageCopy region = {
+        .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+        .imageExtent = { ctx->width, ctx->height, 1 }
+    };
+    vkCmdCopyBufferToImage(cmd, ctx->srcBuffer, ctx->dstImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+
+    // C. Transition TRANSFER_DST_OPTIMAL -> SHADER_READ_ONLY_OPTIMAL
+    VkImageMemoryBarrier2 toShader = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+        .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+        .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+        .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+        .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        .image = ctx->dstImage,
+        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 }
+    };
+    VkDependencyInfo dep2 = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &toShader };
+    vkCmdPipelineBarrier2(cmd, &dep2);
+}
+
+bool mg_vram_create_texture(mg_vulkan* v, const void* rgbaPixels, uint32_t width, uint32_t height,
+                            VkImage* outImage, VkImageView* outView) {
+    VkDeviceSize size = (VkDeviceSize)width * height * 4;
+
+    // 1. Créer la VkImage et l'attacher à vramHeap (DEVICE_LOCAL)
+    VkImageCreateInfo imgInfo = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .imageType = VK_IMAGE_TYPE_2D,
+        .format = VK_FORMAT_R8G8B8A8_UNORM,
+        .extent = { width, height, 1 },
+        .mipLevels = 1, .arrayLayers = 1,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED
+    };
+    if (vkCreateImage(v->device, &imgInfo, NULL, outImage) != VK_SUCCESS) return false;
+    if (!mg_heap_bind_image(&v->vramHeap, *outImage, NULL)) return false;
+
+    // 2. Upload via stagingLoadHeap
+    VkBuffer stagingBuf;
+    void* mapped = NULL;
+    if (!mg_heap_create_buffer(&v->stagingLoadHeap, size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                               &stagingBuf, NULL, &mapped)) return false;
+
+    memcpy(mapped, rgbaPixels, (size_t)size);
+
+    ImageCopyCtx ctx = { .srcBuffer = stagingBuf, .dstImage = *outImage, .width = width, .height = height };
+    mg_immediate_submit(v, record_image_copy, &ctx);
+
+    vkDestroyBuffer(v->device, stagingBuf, NULL);
+    mg_heap_reset(&v->stagingLoadHeap);
+
+    // 3. Créer l'ImageView prête à être donnée à mg_layout_slot !
+    VkImageViewCreateInfo viewInfo = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+        .image = *outImage,
+        .viewType = VK_IMAGE_VIEW_TYPE_2D,
+        .format = VK_FORMAT_R8G8B8A8_UNORM,
+        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 }
+    };
+    return vkCreateImageView(v->device, &viewInfo, NULL, outView) == VK_SUCCESS;
+}
+
+// Helper pour charger un fichier .spv
+static VkShaderModule load_shader_module(VkDevice device, const char* path) {
+    FILE* f = fopen(path, "rb");
+    if (!f) { fprintf(stderr, "Shader introuvable : %s\n", path); exit(1); }
+    fseek(f, 0, SEEK_END);
+    size_t size = ftell(f);
+    rewind(f);
+    uint32_t* code = (uint32_t*)malloc(size);
+    fread(code, 1, size, f);
+    fclose(f);
+
+    VkShaderModuleCreateInfo info = {
+        .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        .codeSize = size,
+        .pCode = code
+    };
+    VkShaderModule mod;
+    vkCreateShaderModule(device, &info, NULL, &mod);
+    free(code);
+    return mod;
+}
+
+
+
+void mg_tv_init(mg_vulkan* v, VkFormat swapchainFormat) {
+    // 1. Initialisation des 4 tas mémoire GPU
+    mg_heap_init(&v->vramBufferHeap, v->carte_graphique, v->device, 32 * 1024 * 1024, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    mg_heap_init_for_textures(&v->vramTextureHeap, v->carte_graphique, v->device, 64 * 1024 * 1024);
+    mg_heap_init_for_depth(&v->swapchainDepthHeap, v->carte_graphique, v->device, 32 * 1024 * 1024);
+    mg_heap_init(&v->uploadHeap, v->carte_graphique, v->device, 16 * 1024 * 1024,
+                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+
+    // 2. Initialisation du Ring Buffer par frame (16 Mo = 8 Mo par frame)
+    mg_ring_init(&v->frameRing, v->carte_graphique, &v->uploadHeap, 16 * 1024 * 1024);
+
+    // 3. Création de la texture TV 320x200 dans vramTextureHeap
+    VkImageCreateInfo imgInfo = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .imageType = VK_IMAGE_TYPE_2D,
+        .format = VK_FORMAT_R8G8B8A8_UNORM,
+        .extent = { TV_WIDTH, TV_HEIGHT, 1 },
+        .mipLevels = 1, .arrayLayers = 1,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED
+    };
+    vkCreateImage(v->device, &imgInfo, NULL, &v->tvImage);
+    mg_heap_bind_image(&v->vramTextureHeap, v->tvImage, NULL);
+
+    VkImageViewCreateInfo viewInfo = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+        .image = v->tvImage,
+        .viewType = VK_IMAGE_VIEW_TYPE_2D,
+        .format = VK_FORMAT_R8G8B8A8_UNORM,
+        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 }
+    };
+    vkCreateImageView(v->device, &viewInfo, NULL, &v->tvImageView);
+
+    // Sampler NEAREST pour des pixels 8-bits bien nets !
+    VkSamplerCreateInfo samplerInfo = {
+        .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+        .magFilter = VK_FILTER_NEAREST,
+        .minFilter = VK_FILTER_NEAREST,
+        .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
+    };
+    vkCreateSampler(v->device, &samplerInfo, NULL, &v->tvSampler);
+
+    // 4. Création du Layout (1 Texture 2D + 16 octets de Push Constants)
+    mg_layout_slot tvSlots[] = {
+        {
+            .binding = 0,
+            .type = MG_SLOT_TEXTURE_2D,
+            .stages = VK_SHADER_STAGE_FRAGMENT_BIT,
+            .imageView = v->tvImageView,
+            .sampler = v->tvSampler
+        }
+    };
+    mg_layout_build(v->device, v->imguiPool, &v->frameRing, tvSlots, 1,
+                    sizeof(QuadPushConstants), VK_SHADER_STAGE_VERTEX_BIT, &v->tvLayout);
+
+    // 5. Compilation des shaders et création du Pipeline TV
+    VkShaderModule vertMod = load_shader_module(v->device, "quad.vert.spv");
+    VkShaderModule fragMod = load_shader_module(v->device, "quad.frag.spv");
+
+    mg_pipeline_desc pipeDesc = {
+        .layout = &v->tvLayout,
+        .vertShader = vertMod,
+        .fragShader = fragMod,
+        .colorFormat = swapchainFormat,
+        .enableBlend = true
+    };
+    v->tvPipeline = mg_pipeline_create(v->device, &pipeDesc);
+
+    vkDestroyShaderModule(v->device, fragMod, NULL);
+    vkDestroyShaderModule(v->device, vertMod, NULL);
+}
+
+void mg_vulkan_next_frame(uint32_t win_width, uint32_t win_height) {
+    mg_vulkan* v = &V;
+    mg_swapchain* sc = &Vswapchain;
+
+    if (win_width == 0 || win_height == 0) {
+        Sleep(10);
+        return;
+    }
+
+    if (win_width != sc->swapchainExtent.width || win_height != sc->swapchainExtent.height) {
+        mg_recreate_swapchain(v, sc, win_width, win_height);
+        return;
+    }
+
+    // Sélection de la frame active (0 ou 1)
+    mg_frame_data* frame = &v->frames[v->currentFrame];
+
+    // 1. Attendre uniquement que CETTE tranche de frame soit libre côté GPU
+    vkWaitForFences(v->device, 1, &frame->inFlightFence, VK_TRUE, UINT64_MAX);
+
+    // 2. Acquérir l'image Swapchain en utilisant le sémaphore de CETTE frame
+    uint32_t imageIndex = 0;
+    VkResult res = vkAcquireNextImageKHR(
+        v->device,
+        sc->swapchain,
+        UINT64_MAX,
+        frame->imageAvailableSem,
+        VK_NULL_HANDLE,
+        &imageIndex
+    );
+
+    if (res == VK_ERROR_OUT_OF_DATE_KHR) {
+        mg_recreate_swapchain(v, sc, win_width, win_height);
+        return;
+    }
+
+    // 3. IMPORTANT : Ne réinitialiser la Fence qu'APRÈS le test OUT_OF_DATE_KHR !
+    // (Sinon, si on fait un return anticipé au-dessus, la fence resterait non-signalée et bloquerait au tour suivant)
+    vkResetFences(v->device, 1, &frame->inFlightFence);
+
+    // 4. Réinitialiser le curseur de la tranche Ring Buffer correspondant à cette frame
+    mg_ring_begin_frame(&v->frameRing, v->currentFrame);
+                                          
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+    // 5. Préparation UI & Enregistrement des commandes dans frame->commandBuffer
+    mg_tick();
+    mg_gui_new_frame();
+    mg_gui_draw_ui();
+
+    VkCommandBuffer cmd = frame->commandBuffer;
+    vkResetCommandBuffer(cmd, 0);
+
+    VkCommandBufferBeginInfo beginInfo = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
+    };
+    vkBeginCommandBuffer(cmd, &beginInfo);
+
+  if (g_tv_vram.dirty) {
+                                                g_tv_vram.dirty = false;
+                                                size_t bytes = TV_WIDTH * TV_HEIGHT * sizeof(uint32_t);
+                                                mg_frame_alloc upload = mg_ring_alloc_raw(&v->frameRing, bytes, 16);
+                                                memcpy(upload.cpuPtr, g_tv_vram.pixels, bytes);
+
+                                                VkImageMemoryBarrier2 toTransfer = {
+                                                    .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                                                    .srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                                                    .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+                                                    .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                                                    .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+                                                    .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                                    .image = v->tvImage,
+                                                    .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 }
+                                                };
+                                                VkDependencyInfo dep1 = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &toTransfer };
+                                                vkCmdPipelineBarrier2(cmd, &dep1);
+
+                                                VkBufferImageCopy region = {
+                                                    .bufferOffset = upload.dynamicOffset,
+                                                    .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+                                                    .imageExtent = { TV_WIDTH, TV_HEIGHT, 1 }
+                                                };
+                                                vkCmdCopyBufferToImage(cmd, v->frameRing.buffer, v->tvImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+
+                                                VkImageMemoryBarrier2 toShader = {
+                                                    .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                                                    .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+                                                    .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                                                    .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                                                    .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+                                                    .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                                    .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                                    .image = v->tvImage,
+                                                    .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 }
+                                                };
+                                                VkDependencyInfo dep2 = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &toShader };
+                                                vkCmdPipelineBarrier2(cmd, &dep2);
+                                            }
+
+
+
+
+
+
+
+    VkClearValue clearColor = { .color = {{ 0.10f, 0.11f, 0.13f, 1.0f }} }; // Fond gris foncé
+    VkRenderingAttachmentInfo colorAttachment = {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+        .imageView = sc->swapchainImageViews[imageIndex],
+        .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+        .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+        .clearValue = clearColor
+    };
+    VkRenderingInfo renderingInfo = {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+        .renderArea = { {0, 0}, sc->swapchainExtent },
+        .layerCount = 1,
+        .colorAttachmentCount = 1,
+        .pColorAttachments = &colorAttachment
+    };
+
+   
+
+        vkCmdBeginRendering(cmd, &renderingInfo);
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+   
+    
+                    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->tvPipeline);
+
+                    VkViewport viewport = { 0.0f, 0.0f, (float)sc->swapchainExtent.width, (float)sc->swapchainExtent.height, 0.0f, 1.0f };
+                    VkRect2D scissor = { {0, 0}, sc->swapchainExtent };
+                    vkCmdSetViewport(cmd, 0, 1, &viewport);
+                    vkCmdSetScissor(cmd, 0, 1, &scissor);
+
+                    mg_layout_bind(cmd, &v->tvLayout, NULL);
+
+                    // Calcul du ratio 4:3 (ou 16:10) centré pour que l'écran 8-bits ne soit pas déformé
+                    float winAspect = (float)sc->swapchainExtent.width / (float)sc->swapchainExtent.height;
+                    float tvAspect  = (float)TV_WIDTH / (float)TV_HEIGHT; // 1.6f (320/200)
+                    QuadPushConstants pc = { .pos = { 0.0f, 0.0f }, .scale = { 1.0f, 1.0f } };
+                    if (winAspect > tvAspect) {
+                        pc.scale[0] = tvAspect / winAspect; // Bandes noires à gauche/droite (Pillarbox)
+                    } else {
+                        pc.scale[1] = winAspect / tvAspect; // Bandes noires en haut/bas (Letterbox)
+                    }
+
+                    vkCmdPushConstants(cmd, v->tvLayout.pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), &pc);
+                    vkCmdDraw(cmd, 6, 1, 0, 0);
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+        
+    
+    
+    // --> Dessin des fenêtres ImGui !
+    mg_gui_render(cmd);
+    
+    vkCmdEndRendering(cmd);
+
+
+
+
+
+
+
+
+
+    vkEndCommandBuffer(cmd);
+
+    // 6. Soumission à la GPU Queue en passant frame->inFlightFence !
+    VkCommandBufferSubmitInfo cmdSubmitInfo = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+        .commandBuffer = cmd
+    };
+    VkSemaphoreSubmitInfo waitSemInfo = {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+        .semaphore = frame->imageAvailableSem,
+        .stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT
+    };
+    VkSemaphoreSubmitInfo signalSemInfo = {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+        .semaphore = frame->renderFinishedSem,
+        .stageMask = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT
+    };
+    VkSubmitInfo2 submitInfo = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+        .waitSemaphoreInfoCount = 1,
+        .pWaitSemaphoreInfos = &waitSemInfo,
+        .commandBufferInfoCount = 1,
+        .pCommandBufferInfos = &cmdSubmitInfo,
+        .signalSemaphoreInfoCount = 1,
+        .pSignalSemaphoreInfos = &signalSemInfo
+    };
+
+    // Le GPU signalera frame->inFlightFence dès qu'il aura fini ce CommandBuffer
+    vkQueueSubmit2(v->graphicsQueue, 1, &submitInfo, frame->inFlightFence);
+
+    // 7. Présentation à l'écran
+    VkPresentInfoKHR presentInfo = {
+        .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+        .waitSemaphoreCount = 1,
+        .pWaitSemaphores = &frame->renderFinishedSem,
+        .swapchainCount = 1,
+        .pSwapchains = &sc->swapchain,
+        .pImageIndices = &imageIndex
+    };
+
+    res = vkQueuePresentKHR(v->graphicsQueue, &presentInfo);
+    if (res == VK_ERROR_OUT_OF_DATE_KHR || res == VK_SUBOPTIMAL_KHR) {
+        mg_recreate_swapchain(v, sc, win_width, win_height);
+    }
+
+    // 8. Passer à la frame suivante (0 -> 1 -> 0 -> 1...) SANS vkQueueWaitIdle !
+    v->currentFrame = (v->currentFrame + 1) % MAX_FRAMES_IN_FLIGHT;
+}
+
+/*
+void mg_vulkan_next_frame_ex(uint32_t win_width, uint32_t win_height)
 {
-    pifc = mg_tick();
+    pinterface = mg_tick();
     mg_vulkan* v = &V;
     mg_swapchain* sc = &Vswapchain;
 
@@ -448,6 +1056,61 @@ void mg_vulkan_next_frame(uint32_t win_width, uint32_t win_height)
     };
 
     vkCmdBeginRendering(cmd, &renderingInfo);
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+   
+    
+                    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->tvPipeline);
+
+                    VkViewport viewport = { 0.0f, 0.0f, (float)sc->swapchainExtent.width, (float)sc->swapchainExtent.height, 0.0f, 1.0f };
+                    VkRect2D scissor = { {0, 0}, sc->swapchainExtent };
+                    vkCmdSetViewport(cmd, 0, 1, &viewport);
+                    vkCmdSetScissor(cmd, 0, 1, &scissor);
+
+                    mg_layout_bind(cmd, &v->tvLayout, NULL);
+
+                    // Calcul du ratio 4:3 (ou 16:10) centré pour que l'écran 8-bits ne soit pas déformé
+                    float winAspect = (float)sc->swapchainExtent.width / (float)sc->swapchainExtent.height;
+                    float tvAspect  = (float)TV_WIDTH / (float)TV_HEIGHT; // 1.6f (320/200)
+                    QuadPushConstants pc = { .pos = { 0.0f, 0.0f }, .scale = { 1.0f, 1.0f } };
+                    if (winAspect > tvAspect) {
+                        pc.scale[0] = tvAspect / winAspect; // Bandes noires à gauche/droite (Pillarbox)
+                    } else {
+                        pc.scale[1] = winAspect / tvAspect; // Bandes noires en haut/bas (Letterbox)
+                    }
+
+                    vkCmdPushConstants(cmd, v->tvLayout.pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), &pc);
+                    vkCmdDraw(cmd, 6, 1, 0, 0);
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+        
+    
     
     // --> Dessin des fenêtres ImGui !
     mg_gui_render(cmd);
@@ -519,4 +1182,7 @@ void mg_vulkan_next_frame(uint32_t win_width, uint32_t win_height)
 
     // Attente simple pour synchroniser la frame suivante (remplaçable par une VkFence plus tard)
     vkQueueWaitIdle(v->graphicsQueue);
-}
+}*/ 
+
+
+

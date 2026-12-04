@@ -33,6 +33,36 @@ static VARIABLE lift_operand(const OPERAND *op, uint8_t size, uint8_t ptr_size,
         case OPER_REG:
             return var_reg(size, op->base);
 
+        case OPER_MEM_IND: {
+            // 1. Adresse du pointeur en Zero Page : zp (ou (zp + X) & 0xFF)
+            VARIABLE ptr_addr = var_const(ptr_size, (uint64_t)(uint8_t)op->val);
+            if (op->base != REG_NONE) {
+                VARIABLE t_zp   = var_temp(ptr_size, (*tmp_cnt)++);
+                VARIABLE t_wrap = var_temp(ptr_size, (*tmp_cnt)++);
+                emit_op(ir, UOP_ADD, t_zp,   ptr_addr, var_reg(ptr_size, op->base));
+                emit_op(ir, UOP_AND, t_wrap, t_zp,     var_const(ptr_size, 0xFF));
+                ptr_addr = t_wrap;
+            }
+
+            // 2. Lecture du pointeur 16 bits (ptr_size) en Zero Page
+            VARIABLE ea = var_temp(ptr_size, (*tmp_cnt)++);
+            emit_op(ir, UOP_LOAD, ea, ptr_addr, none);
+
+            // 3. Post-indexation éventuelle : + Y pour ($zp),Y
+            if (op->index != REG_NONE) {
+                VARIABLE t_ea = var_temp(ptr_size, (*tmp_cnt)++);
+                emit_op(ir, UOP_ADD, t_ea, ea, var_reg(ptr_size, op->index));
+                ea = t_ea;
+            }
+
+            if (!deref) return ea;
+
+            // 4. Lecture de la valeur 8 bits finale (ou renvoi de dst_ea pour STA)
+            if (out_ea) *out_ea = ea;
+            VARIABLE val_tmp = var_temp(size, (*tmp_cnt)++);
+            emit_op(ir, UOP_LOAD, val_tmp, ea, none);
+            return val_tmp;
+        }
         case OPER_MEM:
         case OPER_MEM_POSTINC:
         case OPER_MEM_PREDEC: {
@@ -405,7 +435,7 @@ enum { LEXICON_M68K_COUNT = sizeof(LEXICON_M68K) / sizeof(LEXICON_M68K[0]) };
 const INSTRUCTION_DEF LEXICON_6502[] = {
     // --- Contrôle, Pile & Sauts ---
     { 0xFF, 0x00, -1, UOP_TRAP, 1, FL_NONE, { ENC_NONE,       ENC_NONE },      "brk", "Force Break / Software IRQ" },
-    { 0xFF, 0x40, -1, UOP_RET,  2, FL_NONE, { ENC_NONE,       ENC_NONE },      "rti", "Return from Interrupt" },
+    { 0xFF, 0x40, -1, UOP_RET,  2, FL_ZNCV, { ENC_NONE,       ENC_NONE },      "rti", "Return from Interrupt" },
     { 0xFF, 0x60, -1, UOP_RET,  2, FL_NONE, { ENC_NONE,       ENC_NONE },      "rts", "Return from Subroutine" },
     { 0xFF, 0x20, -1, UOP_CALL, 2, FL_NONE, { ENC_6502_ABS,   ENC_NONE },      "jsr", "Jump to Subroutine" },
     { 0xFF, 0x4C, -1, UOP_JMP,  2, FL_NONE, { ENC_6502_ABS,   ENC_NONE },      "jmp", "Jump Absolute" },
@@ -420,62 +450,164 @@ const INSTRUCTION_DEF LEXICON_6502[] = {
     // --- Branchements relatifs ---
     { 0xFF, 0x10, -1, UOP_JGE,  2, FL_NONE, { ENC_6502_REL,   ENC_NONE },      "bpl", "Branch if Plus (N=0)" },
     { 0xFF, 0x30, -1, UOP_JL,   2, FL_NONE, { ENC_6502_REL,   ENC_NONE },      "bmi", "Branch if Minus (N=1)" },
+    { 0xFF, 0x50, -1, UOP_JGE,  2, FL_NONE, { ENC_6502_REL,   ENC_NONE },      "bvc", "Branch if Overflow Clear (V=0)" },
+    { 0xFF, 0x70, -1, UOP_JL,   2, FL_NONE, { ENC_6502_REL,   ENC_NONE },      "bvs", "Branch if Overflow Set (V=1)" },
     { 0xFF, 0x90, -1, UOP_JL,   2, FL_NONE, { ENC_6502_REL,   ENC_NONE },      "bcc", "Branch if Carry Clear (C=0)" },
     { 0xFF, 0xB0, -1, UOP_JGE,  2, FL_NONE, { ENC_6502_REL,   ENC_NONE },      "bcs", "Branch if Carry Set (C=1)" },
     { 0xFF, 0xD0, -1, UOP_JNE,  2, FL_NONE, { ENC_6502_REL,   ENC_NONE },      "bne", "Branch if Not Equal (Z=0)" },
     { 0xFF, 0xF0, -1, UOP_JE,   2, FL_NONE, { ENC_6502_REL,   ENC_NONE },      "beq", "Branch if Equal (Z=1)" },
 
-    // --- Chargement & Stockage (LDA, LDX, LDY, STA, STX, STY -> format canonique dst, src1) ---
+    // --- Chargement (LDA, LDX, LDY) ---
     { 0xFF, 0xA9, -1, UOP_COPY, 1, FL_ZN,   { ENC_6502_A,     ENC_6502_IMM },  "lda", "Load A Immediate" },
     { 0xFF, 0xA5, -1, UOP_COPY, 1, FL_ZN,   { ENC_6502_A,     ENC_6502_ZP },   "lda", "Load A Zero Page" },
     { 0xFF, 0xB5, -1, UOP_COPY, 1, FL_ZN,   { ENC_6502_A,     ENC_6502_ZPX },  "lda", "Load A Zero Page,X" },
     { 0xFF, 0xAD, -1, UOP_COPY, 1, FL_ZN,   { ENC_6502_A,     ENC_6502_ABS },  "lda", "Load A Absolute" },
     { 0xFF, 0xBD, -1, UOP_COPY, 1, FL_ZN,   { ENC_6502_A,     ENC_6502_ABSX }, "lda", "Load A Absolute,X" },
     { 0xFF, 0xB9, -1, UOP_COPY, 1, FL_ZN,   { ENC_6502_A,     ENC_6502_ABSY }, "lda", "Load A Absolute,Y" },
+    { 0xFF, 0xA1, -1, UOP_COPY, 1, FL_ZN,   { ENC_6502_A,     ENC_6502_INDX }, "lda", "Load A (Indirect,X)" },
+    { 0xFF, 0xB1, -1, UOP_COPY, 1, FL_ZN,   { ENC_6502_A,     ENC_6502_INDY }, "lda", "Load A (Indirect),Y" },
 
     { 0xFF, 0xA2, -1, UOP_COPY, 1, FL_ZN,   { ENC_6502_X,     ENC_6502_IMM },  "ldx", "Load X Immediate" },
     { 0xFF, 0xA6, -1, UOP_COPY, 1, FL_ZN,   { ENC_6502_X,     ENC_6502_ZP },   "ldx", "Load X Zero Page" },
+    { 0xFF, 0xB6, -1, UOP_COPY, 1, FL_ZN,   { ENC_6502_X,     ENC_6502_ZPY },  "ldx", "Load X Zero Page,Y" },
     { 0xFF, 0xAE, -1, UOP_COPY, 1, FL_ZN,   { ENC_6502_X,     ENC_6502_ABS },  "ldx", "Load X Absolute" },
+    { 0xFF, 0xBE, -1, UOP_COPY, 1, FL_ZN,   { ENC_6502_X,     ENC_6502_ABSY }, "ldx", "Load X Absolute,Y" },
 
     { 0xFF, 0xA0, -1, UOP_COPY, 1, FL_ZN,   { ENC_6502_Y,     ENC_6502_IMM },  "ldy", "Load Y Immediate" },
     { 0xFF, 0xA4, -1, UOP_COPY, 1, FL_ZN,   { ENC_6502_Y,     ENC_6502_ZP },   "ldy", "Load Y Zero Page" },
+    { 0xFF, 0xB4, -1, UOP_COPY, 1, FL_ZN,   { ENC_6502_Y,     ENC_6502_ZPX },  "ldy", "Load Y Zero Page,X" },
     { 0xFF, 0xAC, -1, UOP_COPY, 1, FL_ZN,   { ENC_6502_Y,     ENC_6502_ABS },  "ldy", "Load Y Absolute" },
+    { 0xFF, 0xBC, -1, UOP_COPY, 1, FL_ZN,   { ENC_6502_Y,     ENC_6502_ABSX }, "ldy", "Load Y Absolute,X" },
 
+    // --- Stockage (STA, STX, STY) ---
     { 0xFF, 0x85, -1, UOP_COPY, 1, FL_NONE, { ENC_6502_ZP,    ENC_6502_A },    "sta", "Store A Zero Page" },
     { 0xFF, 0x95, -1, UOP_COPY, 1, FL_NONE, { ENC_6502_ZPX,   ENC_6502_A },    "sta", "Store A Zero Page,X" },
     { 0xFF, 0x8D, -1, UOP_COPY, 1, FL_NONE, { ENC_6502_ABS,   ENC_6502_A },    "sta", "Store A Absolute" },
     { 0xFF, 0x9D, -1, UOP_COPY, 1, FL_NONE, { ENC_6502_ABSX,  ENC_6502_A },    "sta", "Store A Absolute,X" },
     { 0xFF, 0x99, -1, UOP_COPY, 1, FL_NONE, { ENC_6502_ABSY,  ENC_6502_A },    "sta", "Store A Absolute,Y" },
+    { 0xFF, 0x81, -1, UOP_COPY, 1, FL_NONE, { ENC_6502_INDX,  ENC_6502_A },    "sta", "Store A (Indirect,X)" },
+    { 0xFF, 0x91, -1, UOP_COPY, 1, FL_NONE, { ENC_6502_INDY,  ENC_6502_A },    "sta", "Store A (Indirect),Y" },
 
     { 0xFF, 0x86, -1, UOP_COPY, 1, FL_NONE, { ENC_6502_ZP,    ENC_6502_X },    "stx", "Store X Zero Page" },
+    { 0xFF, 0x96, -1, UOP_COPY, 1, FL_NONE, { ENC_6502_ZPY,   ENC_6502_X },    "stx", "Store X Zero Page,Y" },
     { 0xFF, 0x8E, -1, UOP_COPY, 1, FL_NONE, { ENC_6502_ABS,   ENC_6502_X },    "stx", "Store X Absolute" },
+
     { 0xFF, 0x84, -1, UOP_COPY, 1, FL_NONE, { ENC_6502_ZP,    ENC_6502_Y },    "sty", "Store Y Zero Page" },
+    { 0xFF, 0x94, -1, UOP_COPY, 1, FL_NONE, { ENC_6502_ZPX,   ENC_6502_Y },    "sty", "Store Y Zero Page,X" },
     { 0xFF, 0x8C, -1, UOP_COPY, 1, FL_NONE, { ENC_6502_ABS,   ENC_6502_Y },    "sty", "Store Y Absolute" },
 
-    // --- Transferts, Incréments & Flags ---
+    // --- Transferts, Incréments/Décréments & Flags ---
     { 0xFF, 0xAA, -1, UOP_COPY, 1, FL_ZN,   { ENC_6502_X,     ENC_6502_A },    "tax", "Transfer A to X" },
     { 0xFF, 0x8A, -1, UOP_COPY, 1, FL_ZN,   { ENC_6502_A,     ENC_6502_X },    "txa", "Transfer X to A" },
     { 0xFF, 0xA8, -1, UOP_COPY, 1, FL_ZN,   { ENC_6502_Y,     ENC_6502_A },    "tay", "Transfer A to Y" },
     { 0xFF, 0x98, -1, UOP_COPY, 1, FL_ZN,   { ENC_6502_A,     ENC_6502_Y },    "tya", "Transfer Y to A" },
+    { 0xFF, 0xBA, -1, UOP_COPY, 1, FL_ZN,   { ENC_6502_X,     ENC_6502_SP },   "tsx", "Transfer Stack Pointer to X" },
+    { 0xFF, 0x9A, -1, UOP_COPY, 1, FL_NONE, { ENC_6502_SP,    ENC_6502_X },    "txs", "Transfer X to Stack Pointer" },
+
     { 0xFF, 0xE8, -1, UOP_ADD,  1, FL_ZN,   { ENC_6502_X,     ENC_NONE },      "inx", "Increment X" },
     { 0xFF, 0xCA, -1, UOP_SUB,  1, FL_ZN,   { ENC_6502_X,     ENC_NONE },      "dex", "Decrement X" },
     { 0xFF, 0xC8, -1, UOP_ADD,  1, FL_ZN,   { ENC_6502_Y,     ENC_NONE },      "iny", "Increment Y" },
     { 0xFF, 0x88, -1, UOP_SUB,  1, FL_ZN,   { ENC_6502_Y,     ENC_NONE },      "dey", "Decrement Y" },
+
+    { 0xFF, 0xE6, -1, UOP_ADD,  1, FL_ZN,   { ENC_6502_ZP,    ENC_NONE },      "inc", "Increment Memory Zero Page" },
+    { 0xFF, 0xF6, -1, UOP_ADD,  1, FL_ZN,   { ENC_6502_ZPX,   ENC_NONE },      "inc", "Increment Memory Zero Page,X" },
+    { 0xFF, 0xEE, -1, UOP_ADD,  1, FL_ZN,   { ENC_6502_ABS,   ENC_NONE },      "inc", "Increment Memory Absolute" },
+    { 0xFF, 0xFE, -1, UOP_ADD,  1, FL_ZN,   { ENC_6502_ABSX,  ENC_NONE },      "inc", "Increment Memory Absolute,X" },
+
+    { 0xFF, 0xC6, -1, UOP_SUB,  1, FL_ZN,   { ENC_6502_ZP,    ENC_NONE },      "dec", "Decrement Memory Zero Page" },
+    { 0xFF, 0xD6, -1, UOP_SUB,  1, FL_ZN,   { ENC_6502_ZPX,   ENC_NONE },      "dec", "Decrement Memory Zero Page,X" },
+    { 0xFF, 0xCE, -1, UOP_SUB,  1, FL_ZN,   { ENC_6502_ABS,   ENC_NONE },      "dec", "Decrement Memory Absolute" },
+    { 0xFF, 0xDE, -1, UOP_SUB,  1, FL_ZN,   { ENC_6502_ABSX,  ENC_NONE },      "dec", "Decrement Memory Absolute,X" },
+
     { 0xFF, 0x18, -1, UOP_COPY, 1, FL_C,    { ENC_6502_C_0,   ENC_NONE },      "clc", "Clear Carry Flag" },
     { 0xFF, 0x38, -1, UOP_COPY, 1, FL_C,    { ENC_6502_C_1,   ENC_NONE },      "sec", "Set Carry Flag" },
-    { 0xFF, 0x78, -1, UOP_NOP,  1, FL_NONE, { ENC_NONE,       ENC_NONE },      "sei", "Set Interrupt Disable" },
     { 0xFF, 0x58, -1, UOP_NOP,  1, FL_NONE, { ENC_NONE,       ENC_NONE },      "cli", "Clear Interrupt Disable" },
+    { 0xFF, 0x78, -1, UOP_NOP,  1, FL_NONE, { ENC_NONE,       ENC_NONE },      "sei", "Set Interrupt Disable" },
+    { 0xFF, 0xB8, -1, UOP_NOP,  1, FL_NONE, { ENC_NONE,       ENC_NONE },      "clv", "Clear Overflow Flag" },
+    { 0xFF, 0xD8, -1, UOP_NOP,  1, FL_NONE, { ENC_NONE,       ENC_NONE },      "cld", "Clear Decimal Mode" },
+    { 0xFF, 0xF8, -1, UOP_NOP,  1, FL_NONE, { ENC_NONE,       ENC_NONE },      "sed", "Set Decimal Mode" },
 
-    // --- Arithmétique, Logique & Comparaisons ---
+    // --- Arithmétique (ADC, SBC) ---
     { 0xFF, 0x69, -1, UOP_ADD,  1, FL_ZNCV, { ENC_6502_A,     ENC_6502_IMM },  "adc", "Add with Carry Immediate" },
-    { 0xFF, 0xE9, -1, UOP_SUB,  1, FL_ZNCV, { ENC_6502_A,     ENC_6502_IMM },  "sbc", "Subtract with Carry Immediate" },
-    { 0xFF, 0x29, -1, UOP_AND,  1, FL_ZN,   { ENC_6502_A,     ENC_6502_IMM },  "and", "Logical AND Immediate" },
-    { 0xFF, 0x09, -1, UOP_OR,   1, FL_ZN,   { ENC_6502_A,     ENC_6502_IMM },  "ora", "Logical OR Immediate" },
-    { 0xFF, 0x49, -1, UOP_XOR,  1, FL_ZN,   { ENC_6502_A,     ENC_6502_IMM },  "eor", "Exclusive OR Immediate" },
-    { 0xFF, 0xC9, -1, UOP_CMP,  1, FL_ZNC,  { ENC_6502_A,     ENC_6502_IMM },  "cmp", "Compare A Immediate" },
-    { 0xFF, 0xE0, -1, UOP_CMP,  1, FL_ZNC,  { ENC_6502_X,     ENC_6502_IMM },  "cpx", "Compare X Immediate" },
-    { 0xFF, 0xC0, -1, UOP_CMP,  1, FL_ZNC,  { ENC_6502_Y,     ENC_6502_IMM },  "cpy", "Compare Y Immediate" },
+    { 0xFF, 0x65, -1, UOP_ADD,  1, FL_ZNCV, { ENC_6502_A,     ENC_6502_ZP },   "adc", "Add with Carry Zero Page" },
+    { 0xFF, 0x75, -1, UOP_ADD,  1, FL_ZNCV, { ENC_6502_A,     ENC_6502_ZPX },  "adc", "Add with Carry Zero Page,X" },
+    { 0xFF, 0x6D, -1, UOP_ADD,  1, FL_ZNCV, { ENC_6502_A,     ENC_6502_ABS },  "adc", "Add with Carry Absolute" },
+    { 0xFF, 0x7D, -1, UOP_ADD,  1, FL_ZNCV, { ENC_6502_A,     ENC_6502_ABSX }, "adc", "Add with Carry Absolute,X" },
+    { 0xFF, 0x79, -1, UOP_ADD,  1, FL_ZNCV, { ENC_6502_A,     ENC_6502_ABSY }, "adc", "Add with Carry Absolute,Y" },
+    { 0xFF, 0x61, -1, UOP_ADD,  1, FL_ZNCV, { ENC_6502_A,     ENC_6502_INDX }, "adc", "Add with Carry (Indirect,X)" },
+    { 0xFF, 0x71, -1, UOP_ADD,  1, FL_ZNCV, { ENC_6502_A,     ENC_6502_INDY }, "adc", "Add with Carry (Indirect),Y" },
 
+    { 0xFF, 0xE9, -1, UOP_SUB,  1, FL_ZNCV, { ENC_6502_A,     ENC_6502_IMM },  "sbc", "Subtract with Carry Immediate" },
+    { 0xFF, 0xE5, -1, UOP_SUB,  1, FL_ZNCV, { ENC_6502_A,     ENC_6502_ZP },   "sbc", "Subtract with Carry Zero Page" },
+    { 0xFF, 0xF5, -1, UOP_SUB,  1, FL_ZNCV, { ENC_6502_A,     ENC_6502_ZPX },  "sbc", "Subtract with Carry Zero Page,X" },
+    { 0xFF, 0xED, -1, UOP_SUB,  1, FL_ZNCV, { ENC_6502_A,     ENC_6502_ABS },  "sbc", "Subtract with Carry Absolute" },
+    { 0xFF, 0xFD, -1, UOP_SUB,  1, FL_ZNCV, { ENC_6502_A,     ENC_6502_ABSX }, "sbc", "Subtract with Carry Absolute,X" },
+    { 0xFF, 0xF9, -1, UOP_SUB,  1, FL_ZNCV, { ENC_6502_A,     ENC_6502_ABSY }, "sbc", "Subtract with Carry Absolute,Y" },
+    { 0xFF, 0xE1, -1, UOP_SUB,  1, FL_ZNCV, { ENC_6502_A,     ENC_6502_INDX }, "sbc", "Subtract with Carry (Indirect,X)" },
+    { 0xFF, 0xF1, -1, UOP_SUB,  1, FL_ZNCV, { ENC_6502_A,     ENC_6502_INDY }, "sbc", "Subtract with Carry (Indirect),Y" },
+    // --- Logique & Test de bits (AND, ORA, EOR, BIT) ---
+    { 0xFF, 0x29, -1, UOP_AND,  1, FL_ZN,   { ENC_6502_A,     ENC_6502_IMM },  "and", "Logical AND Immediate" },
+    { 0xFF, 0x25, -1, UOP_AND,  1, FL_ZN,   { ENC_6502_A,     ENC_6502_ZP },   "and", "Logical AND Zero Page" },
+    { 0xFF, 0x35, -1, UOP_AND,  1, FL_ZN,   { ENC_6502_A,     ENC_6502_ZPX },  "and", "Logical AND Zero Page,X" },
+    { 0xFF, 0x2D, -1, UOP_AND,  1, FL_ZN,   { ENC_6502_A,     ENC_6502_ABS },  "and", "Logical AND Absolute" },
+    { 0xFF, 0x3D, -1, UOP_AND,  1, FL_ZN,   { ENC_6502_A,     ENC_6502_ABSX }, "and", "Logical AND Absolute,X" },
+    { 0xFF, 0x39, -1, UOP_AND,  1, FL_ZN,   { ENC_6502_A,     ENC_6502_ABSY }, "and", "Logical AND Absolute,Y" },
+    { 0xFF, 0x21, -1, UOP_AND,  1, FL_ZN,   { ENC_6502_A,     ENC_6502_INDX }, "and", "Logical AND (Indirect,X)" },
+    { 0xFF, 0x31, -1, UOP_AND,  1, FL_ZN,   { ENC_6502_A,     ENC_6502_INDY }, "and", "Logical AND (Indirect),Y" },
+    { 0xFF, 0x09, -1, UOP_OR,   1, FL_ZN,   { ENC_6502_A,     ENC_6502_IMM },  "ora", "Logical OR Immediate" },
+    { 0xFF, 0x05, -1, UOP_OR,   1, FL_ZN,   { ENC_6502_A,     ENC_6502_ZP },   "ora", "Logical OR Zero Page" },
+    { 0xFF, 0x15, -1, UOP_OR,   1, FL_ZN,   { ENC_6502_A,     ENC_6502_ZPX },  "ora", "Logical OR Zero Page,X" },
+    { 0xFF, 0x0D, -1, UOP_OR,   1, FL_ZN,   { ENC_6502_A,     ENC_6502_ABS },  "ora", "Logical OR Absolute" },
+    { 0xFF, 0x1D, -1, UOP_OR,   1, FL_ZN,   { ENC_6502_A,     ENC_6502_ABSX }, "ora", "Logical OR Absolute,X" },
+    { 0xFF, 0x19, -1, UOP_OR,   1, FL_ZN,   { ENC_6502_A,     ENC_6502_ABSY }, "ora", "Logical OR Absolute,Y" },
+    { 0xFF, 0x01, -1, UOP_OR,   1, FL_ZN,   { ENC_6502_A,     ENC_6502_INDX }, "ora", "Logical OR (Indirect,X)" },
+    { 0xFF, 0x11, -1, UOP_OR,   1, FL_ZN,   { ENC_6502_A,     ENC_6502_INDY }, "ora", "Logical OR (Indirect),Y" },
+    { 0xFF, 0x49, -1, UOP_XOR,  1, FL_ZN,   { ENC_6502_A,     ENC_6502_IMM },  "eor", "Exclusive OR Immediate" },
+    { 0xFF, 0x45, -1, UOP_XOR,  1, FL_ZN,   { ENC_6502_A,     ENC_6502_ZP },   "eor", "Exclusive OR Zero Page" },
+    { 0xFF, 0x55, -1, UOP_XOR,  1, FL_ZN,   { ENC_6502_A,     ENC_6502_ZPX },  "eor", "Exclusive OR Zero Page,X" },
+    { 0xFF, 0x4D, -1, UOP_XOR,  1, FL_ZN,   { ENC_6502_A,     ENC_6502_ABS },  "eor", "Exclusive OR Absolute" },
+    { 0xFF, 0x5D, -1, UOP_XOR,  1, FL_ZN,   { ENC_6502_A,     ENC_6502_ABSX }, "eor", "Exclusive OR Absolute,X" },
+    { 0xFF, 0x59, -1, UOP_XOR,  1, FL_ZN,   { ENC_6502_A,     ENC_6502_ABSY }, "eor", "Exclusive OR Absolute,Y" },
+    { 0xFF, 0x41, -1, UOP_XOR,  1, FL_ZN,   { ENC_6502_A,     ENC_6502_INDX }, "eor", "Exclusive OR (Indirect,X)" },
+    { 0xFF, 0x51, -1, UOP_XOR,  1, FL_ZN,   { ENC_6502_A,     ENC_6502_INDY }, "eor", "Exclusive OR (Indirect),Y" },
+    { 0xFF, 0x24, -1, UOP_TEST, 1, FL_ZN,   { ENC_6502_A,     ENC_6502_ZP },   "bit", "Bit Test Zero Page" },
+    { 0xFF, 0x2C, -1, UOP_TEST, 1, FL_ZN,   { ENC_6502_A,     ENC_6502_ABS },  "bit", "Bit Test Absolute" },
+    // --- Comparaisons (CMP, CPX, CPY) ---
+    { 0xFF, 0xC9, -1, UOP_CMP,  1, FL_ZNC,  { ENC_6502_A,     ENC_6502_IMM },  "cmp", "Compare A Immediate" },
+    { 0xFF, 0xC5, -1, UOP_CMP,  1, FL_ZNC,  { ENC_6502_A,     ENC_6502_ZP },   "cmp", "Compare A Zero Page" },
+    { 0xFF, 0xD5, -1, UOP_CMP,  1, FL_ZNC,  { ENC_6502_A,     ENC_6502_ZPX },  "cmp", "Compare A Zero Page,X" },
+    { 0xFF, 0xCD, -1, UOP_CMP,  1, FL_ZNC,  { ENC_6502_A,     ENC_6502_ABS },  "cmp", "Compare A Absolute" },
+    { 0xFF, 0xDD, -1, UOP_CMP,  1, FL_ZNC,  { ENC_6502_A,     ENC_6502_ABSX }, "cmp", "Compare A Absolute,X" },
+    { 0xFF, 0xD9, -1, UOP_CMP,  1, FL_ZNC,  { ENC_6502_A,     ENC_6502_ABSY }, "cmp", "Compare A Absolute,Y" },
+    { 0xFF, 0xC1, -1, UOP_CMP,  1, FL_ZNC,  { ENC_6502_A,     ENC_6502_INDX }, "cmp", "Compare A (Indirect,X)" },
+    { 0xFF, 0xD1, -1, UOP_CMP,  1, FL_ZNC,  { ENC_6502_A,     ENC_6502_INDY }, "cmp", "Compare A (Indirect),Y" },
+    { 0xFF, 0xE0, -1, UOP_CMP,  1, FL_ZNC,  { ENC_6502_X,     ENC_6502_IMM },  "cpx", "Compare X Immediate" },
+    { 0xFF, 0xE4, -1, UOP_CMP,  1, FL_ZNC,  { ENC_6502_X,     ENC_6502_ZP },   "cpx", "Compare X Zero Page" },
+    { 0xFF, 0xEC, -1, UOP_CMP,  1, FL_ZNC,  { ENC_6502_X,     ENC_6502_ABS },  "cpx", "Compare X Absolute" },
+    { 0xFF, 0xC0, -1, UOP_CMP,  1, FL_ZNC,  { ENC_6502_Y,     ENC_6502_IMM },  "cpy", "Compare Y Immediate" },
+    { 0xFF, 0xC4, -1, UOP_CMP,  1, FL_ZNC,  { ENC_6502_Y,     ENC_6502_ZP },   "cpy", "Compare Y Zero Page" },
+    { 0xFF, 0xCC, -1, UOP_CMP,  1, FL_ZNC,  { ENC_6502_Y,     ENC_6502_ABS },  "cpy", "Compare Y Absolute" },
+    // --- Décalages & Rotations (ASL, LSR, ROL, ROR) ---
+    { 0xFF, 0x0A, -1, UOP_SHL,  1, FL_ZNC,  { ENC_6502_A,     ENC_NONE },      "asl", "Arithmetic Shift Left A" },
+    { 0xFF, 0x06, -1, UOP_SHL,  1, FL_ZNC,  { ENC_6502_ZP,    ENC_NONE },      "asl", "Arithmetic Shift Left Zero Page" },
+    { 0xFF, 0x16, -1, UOP_SHL,  1, FL_ZNC,  { ENC_6502_ZPX,   ENC_NONE },      "asl", "Arithmetic Shift Left Zero Page,X" },
+    { 0xFF, 0x0E, -1, UOP_SHL,  1, FL_ZNC,  { ENC_6502_ABS,   ENC_NONE },      "asl", "Arithmetic Shift Left Absolute" },
+    { 0xFF, 0x1E, -1, UOP_SHL,  1, FL_ZNC,  { ENC_6502_ABSX,  ENC_NONE },      "asl", "Arithmetic Shift Left Absolute,X" },
+    { 0xFF, 0x4A, -1, UOP_SHR,  1, FL_ZNC,  { ENC_6502_A,     ENC_NONE },      "lsr", "Logical Shift Right A" },
+    { 0xFF, 0x46, -1, UOP_SHR,  1, FL_ZNC,  { ENC_6502_ZP,    ENC_NONE },      "lsr", "Logical Shift Right Zero Page" },
+    { 0xFF, 0x56, -1, UOP_SHR,  1, FL_ZNC,  { ENC_6502_ZPX,   ENC_NONE },      "lsr", "Logical Shift Right Zero Page,X" },
+    { 0xFF, 0x4E, -1, UOP_SHR,  1, FL_ZNC,  { ENC_6502_ABS,   ENC_NONE },      "lsr", "Logical Shift Right Absolute" },
+    { 0xFF, 0x5E, -1, UOP_SHR,  1, FL_ZNC,  { ENC_6502_ABSX,  ENC_NONE },      "lsr", "Logical Shift Right Absolute,X" },
+    { 0xFF, 0x2A, -1, UOP_SHL,  1, FL_ZNC,  { ENC_6502_A,     ENC_NONE },      "rol", "Rotate Left A" },
+    { 0xFF, 0x26, -1, UOP_SHL,  1, FL_ZNC,  { ENC_6502_ZP,    ENC_NONE },      "rol", "Rotate Left Zero Page" },
+    { 0xFF, 0x36, -1, UOP_SHL,  1, FL_ZNC,  { ENC_6502_ZPX,   ENC_NONE },      "rol", "Rotate Left Zero Page,X" },
+    { 0xFF, 0x2E, -1, UOP_SHL,  1, FL_ZNC,  { ENC_6502_ABS,   ENC_NONE },      "rol", "Rotate Left Absolute" },
+    { 0xFF, 0x3E, -1, UOP_SHL,  1, FL_ZNC,  { ENC_6502_ABSX,  ENC_NONE },      "rol", "Rotate Left Absolute,X" },
+    { 0xFF, 0x6A, -1, UOP_SHR,  1, FL_ZNC,  { ENC_6502_A,     ENC_NONE },      "ror", "Rotate Right A" },
+    { 0xFF, 0x66, -1, UOP_SHR,  1, FL_ZNC,  { ENC_6502_ZP,    ENC_NONE },      "ror", "Rotate Right Zero Page" },
+    { 0xFF, 0x76, -1, UOP_SHR,  1, FL_ZNC,  { ENC_6502_ZPX,   ENC_NONE },      "ror", "Rotate Right Zero Page,X" },
+    { 0xFF, 0x6E, -1, UOP_SHR,  1, FL_ZNC,  { ENC_6502_ABS,   ENC_NONE },      "ror", "Rotate Right Absolute" },
+    { 0xFF, 0x7E, -1, UOP_SHR,  1, FL_ZNC,  { ENC_6502_ABSX,  ENC_NONE },      "ror", "Rotate Right Absolute,X" },
     // =========================================================================
     // OPCODES NON DOCUMENTÉS (Illegal Opcodes MOS 6502)
     // =========================================================================
@@ -489,7 +621,7 @@ const INSTRUCTION_DEF LEXICON_6502[] = {
     { 0xFF, 0xEF, -1, UOP_SUB,  1, FL_ZNCV, { ENC_6502_ABS,   ENC_6502_A },    "isb", "[UNDOC] INC + SBC (Absolute)" },
     { 0xFF, 0x04, -1, UOP_NOP,  1, FL_NONE, { ENC_6502_ZP,    ENC_NONE },      "dop", "[UNDOC] 2-byte NOP (Zero Page)" },
     { 0xFF, 0x0C, -1, UOP_NOP,  1, FL_NONE, { ENC_6502_ABS,   ENC_NONE },      "top", "[UNDOC] 3-byte NOP (Absolute)" },
-    { 0xFF, 0x02, -1, UOP_TRAP, 1, FL_NONE, { ENC_NONE,       ENC_NONE },      "jam", "[UNDOC] Halt CPU Bus (likely DATA!)" }
+    { 0xFF, 0x02, -1, UOP_TRAP, 1, FL_NONE, { ENC_NONE,       ENC_NONE },      "kil", "[UNDOC] Halt / Jam CPU" }
 };
 enum { LEXICON_6502_COUNT = sizeof(LEXICON_6502) / sizeof(LEXICON_6502[0]) };
 
@@ -580,6 +712,22 @@ static void dec_6502_ind(DECODE_CTX *c, OPERAND *out) {
 static void dec_6502_rel(DECODE_CTX *c, OPERAND *out) {
     int8_t disp = (int8_t)head_read8(c->head);
     *out = (OPERAND){ .type = OPER_ADDR, .val = c->head->addr + disp };
+}
+
+static void dec_6502_sp(DECODE_CTX *c, OPERAND *out) {
+    (void)c;
+    // Remplacez REG_6502_S par le nom exact de votre registre SP (ex: REG_6502_SP)
+    *out = (OPERAND){ .type = OPER_REG, .base = REG_6502_S, .implicit = true };
+}
+
+static void dec_6502_indx(DECODE_CTX *c, OPERAND *out) {
+    // ($zp,X) : base = X (ajouté avant déréférencement en Zero Page)
+    *out = (OPERAND){ .type = OPER_MEM_IND, .base = REG_6502_X, .index = REG_NONE, .val = head_read8(c->head) };
+}
+
+static void dec_6502_indy(DECODE_CTX *c, OPERAND *out) {
+    // ($zp),Y : index = Y (ajouté après déréférencement du pointeur)
+    *out = (OPERAND){ .type = OPER_MEM_IND, .base = REG_NONE, .index = REG_6502_Y, .val = head_read8(c->head) };
 }
 
 // --- Encodeurs AVR (op_word 16 bits) ---
@@ -907,6 +1055,7 @@ const ParamDecoder PARAM_DECODERS[] = {
     [ENC_6502_A]         = dec_6502_a,
     [ENC_6502_X]         = dec_6502_x,
     [ENC_6502_Y]         = dec_6502_y,
+    [ENC_6502_SP]        = dec_6502_sp,
     [ENC_6502_SR]        = dec_6502_sr,
     [ENC_6502_C_0]       = dec_6502_c0,
     [ENC_6502_C_1]       = dec_6502_c1,
@@ -918,6 +1067,8 @@ const ParamDecoder PARAM_DECODERS[] = {
     [ENC_6502_ABSX]      = dec_6502_absx,
     [ENC_6502_ABSY]      = dec_6502_absy,
     [ENC_6502_IND]       = dec_6502_ind,
+    [ENC_6502_INDX]      = dec_6502_indx,
+    [ENC_6502_INDY]      = dec_6502_indy,
     [ENC_6502_REL]       = dec_6502_rel,
 
     // Arduino AVR
@@ -4227,12 +4378,19 @@ const char *arch_name(ArchType a) {
         default:          return "Inconnue";
     }
 }
+
+#include "mg_ram.h"
+#include "mp_thread.h"
+
+mg_tv_vram g_tv_vram;
+extern volatile bool g_system_running;
+
 void mg_test_vulkan(void);
 void mg_ex_main(void)
 {
 
-    FILE *f = fopen("arch/test_structures.obj", "rb");
-    if (!f){ printf("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!MAUVAIS NOM!!!!!!!!!!!!!!!!!!!!!!!!"); return 1;
+    FILE *f = fopen("system.bin", "rb");
+    if (!f){ printf("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!MAUVAIS NOM!!!!!!!!!!!!!!!!!!!!!!!!"); return;
                     }
 
     fseek(f, 0, SEEK_END);
@@ -4327,8 +4485,12 @@ void mg_ex_main(void)
     }
     //print_ir_vector(code, &vec);
 
+    
+    
+    
+    
+    
     free(buf);
-   
     vec_free(&table_de_rellocation);
     vec_free(&symbols);
     vec_free(&sections);
@@ -4344,12 +4506,27 @@ void mg_ex_main(void)
     // Passe 2 : Boucle d'affichage
     print_ir_vector(sample_code, &vec);*/
 
-    
-    return 0;
+    uint8_t frame = 0;
+    while (g_system_running) {
+    for (int y = 0; y < TV_HEIGHT; y++) {
+        for (int x = 0; x < TV_WIDTH; x++) {
+            uint8_t r = (uint8_t)(x + frame);
+            uint8_t g = (uint8_t)(y + frame * 2);
+            uint8_t b = (uint8_t)((x ^ y) + frame);
+            g_tv_vram.pixels[y * TV_WIDTH + x] = (0xFF << 24) | (b << 16) | (g << 8) | r;
+        }
+    }
+    g_tv_vram.dirty = true;
+    frame++;
+    mp_sleep_ms(16);
 }
+
+}
+
+
 
 int main(void) {
     mg_test_vulkan();
     
-   
+   return 0;
 }

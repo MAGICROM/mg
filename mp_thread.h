@@ -48,6 +48,10 @@ typedef void (*mp_thread_fn)(void *arg);
     static inline void mp_cond_signal(mp_cond_t *c)                  { WakeConditionVariable(c); }
     static inline void mp_cond_destroy(mp_cond_t *c)                 { (void)c; }
 
+    static inline void mp_sleep_ms(DWORD ms) {
+    Sleep(ms);
+}
+
 #else
     #include <pthread.h>
 
@@ -85,6 +89,13 @@ typedef void (*mp_thread_fn)(void *arg);
     static inline void mp_cond_wait(mp_cond_t *c, mp_mutex_t *m)     { pthread_cond_wait(c, m); }
     static inline void mp_cond_signal(mp_cond_t *c)                  { pthread_cond_signal(c); }
     static inline void mp_cond_destroy(mp_cond_t *c)                 { pthread_cond_destroy(c); }
+
+    static inline void mp_sleep_ms(uint32_t ms) {
+    struct timespec ts;
+    ts.tv_sec = ms / 1000;
+    ts.tv_nsec = (ms % 1000) * 1000000L;
+    nanosleep(&ts, NULL);
+}
 #endif
 
 /*

@@ -9,6 +9,7 @@
 #define SN_INTERFACE_H_IMPL_WIN32_SINGLETON
 #include "mg_interface.h"
 
+
 typedef struct {
     uint8_t id;
     HWND hwnd;
@@ -226,7 +227,7 @@ unsigned __stdcall windows_msg_loop(void* arg) {
 }
 
 // Drapeau partagé pour arrêter proprement tous les threads à la fermeture
-static volatile bool g_system_running = true;
+volatile bool g_system_running = true;
 
 // ============================================================================
 // THREAD 3 : TV / GPU (VULKAN)
@@ -269,6 +270,7 @@ void mg_test_vulkan(void) {
     // 2. Lancer le Thread TV (Vulkan)
     HANDLE hTvThread = (HANDLE)_beginthreadex(NULL, 0, tv_vulkan_thread, hwnd, 0, NULL);
 
+    g_system_running = true;
     // 3. Lancer le Thread Émulateur (CPU + Désassembleur)
     HANDLE hEmuThread = (HANDLE)_beginthreadex(NULL, 0, emulator_cpu_thread, NULL, 0, NULL);
 

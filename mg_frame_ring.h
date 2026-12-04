@@ -50,6 +50,12 @@ void mg_ring_destroy(mg_frame_ring* ring, VkDevice device);
 #endif // MG_FRAME_RING_H
 
 /*
+A 
+Pour un Uniform Buffer (ex: CameraUBO ou ShaderParams) :
+
+Tu crées un seul VkDescriptorSet au démarrage de type VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC lié 
+à ring.buffer (avec offset = 0 et range = sizeof(CameraUBO)). Ensuite, à chaque frame :
+
 // 1. Allocation et cast direct en 1 ligne !
 uint32_t uboOffset = 0;
 CameraUBO* cam = MG_RING_PUSH_UBO(&v->frameRing, CameraUBO, &uboOffset);
@@ -65,6 +71,12 @@ vkCmdBindDescriptorSets(
     0, 1, &globalDynamicDescSet,
     1, &uboOffset // <-- Ton offset dynamique calculé côté CPU !
 );
+
+
+B Pour blitter ta VRAM vers la texture GPU (zéro Staging Buffer séparé !) :
+
+Tu utilises le même ring pour copier g_vram.pixels avant vkCmdCopyBufferToImage :
+
 
 size_t vramBytes = VRAM_WIDTH * VRAM_HEIGHT * sizeof(uint32_t);
 mg_frame_alloc upload = mg_ring_alloc_raw(&v->frameRing, vramBytes, 16);
