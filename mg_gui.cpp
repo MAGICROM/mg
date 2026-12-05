@@ -8,6 +8,7 @@
 #include "imgui_impl_win32.h"
 #include "imgui_impl_vulkan.h"
 #include "mg_interface.h"
+#include "mg_vulkan.h"
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
@@ -90,6 +91,55 @@ void mg_gui_new_frame(void) {
     mp_mutex_unlock(&g_imgui_mtx);
 }
 
+
+extern "C" {
+bool mg_cant_compile(mg_vulkan* v);
+void mg_trigger_shader_compile(mg_vulkan* v,uint32_t pslot);
+bool mg_load_shader_source(const char* filepath, char* outBuffer, size_t bufferSize);
+}
+void mg_gui_draw_shader_editor(mg_vulkan* v) {
+    ImGui::Begin("Fragment Shader");
+
+    // Désactiver les boutons tant que l'ancien pipeline n'a pas fini sa retraite GPU
+    bool canCompile = !mg_cant_compile(v);
+    ImGui::BeginDisabled(!canCompile);
+
+    // Bouton 1 : Relit le fichier sur le disque et compile
+    if (ImGui::Button("Recharger depuis fichier")) {
+        if (mg_load_shader_source("shaders/tv.frag", v->liveFragSource,sizeof(v->liveFragSource))) {
+            mg_trigger_shader_compile(v,0);
+        }
+    }
+
+    ImGui::SameLine();
+
+    // Bouton 2 : Compile le texte actuel de l'éditeur (ou Ctrl+Entrée)
+    bool ctrlEnter = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) &&
+                     ImGui::GetIO().KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Enter);
+
+    if (ImGui::Button("Compiler (Ctrl+Entree)") || ctrlEnter) {
+        mg_trigger_shader_compile(v,0);
+    }
+
+    ImGui::EndDisabled();
+
+    // Zone d'édition en RAM
+    ImGui::InputTextMultiline(
+        "##glsl",
+        v->liveFragSource,
+        sizeof(v->liveFragSource),
+        ImVec2(-FLT_MIN, ImGui::GetTextLineHeight() * 20),
+        ImGuiInputTextFlags_AllowTabInput
+    );
+
+    // Affichage des erreurs shaderc si le GLSL est invalide
+    if (v->liveShaderError[0] != '\0') {
+        ImGui::Separator();
+        ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f), "%s", v->liveShaderError);
+    }
+
+    ImGui::End();
+}
 void mg_gui_draw_ui(void) {
     if (!g_imgui_ready) return;
 

@@ -2,12 +2,11 @@
 #include "mg_gui.h"
 #include "mg_interface.h"
 #include "mg_frame_ring.h"
-#include "mg_ram.h"
 
+#include "mg_ram.h"
 
 mg_vulkan V = {0};
 mg_swapchain Vswapchain;
-mg_frame Vframe;
 
 // ============================================================================
 // 1. OUVERTURE DE L'INSTANCE (MULTIPLATEFORME)
@@ -48,7 +47,7 @@ static void mg_init_imgui_vulkan(mg_vulkan* v, mg_swapchain* sc)
     mg_gui_init_vulkan(&gui_info);
 }
 
-void mg_open_vulkan(void)
+void mg_vulkan_open(void)
 {
     mg_vulkan* v = &V;
     memset(v, 0, sizeof(mg_vulkan));
@@ -84,11 +83,60 @@ void mg_open_vulkan(void)
     }
 }
 
+void mg_vulkan_close(void)
+{
+    mg_vulkan* v = &V;
+
+    if (v->device != VK_NULL_HANDLE) {
+        // 1. TOUJOURS attendre le GPU en tout premier !
+        vkDeviceWaitIdle(v->device);
+
+        // 2. Détruire les ressources liées aux frames, la swapchain et tes objets TV
+        mg_frames_destroy(v);
+        mg_swapchain_destroy(&Vswapchain);
+        // Appelle mg_tv_close(v) ici si ce n'est pas déjà fait juste avant mg_close_vulkan()
+
+        // 3. Détruire ImGui et son DescriptorPool
+        if (v->imguiPool != VK_NULL_HANDLE) {
+            mg_gui_shutdown_vulkan();
+            vkDestroyDescriptorPool(v->device, v->imguiPool, NULL);
+        }
+
+        // 4. Détruire le CommandPool
+        if (v->commandPool != VK_NULL_HANDLE) {
+            vkDestroyCommandPool(v->device, v->commandPool, NULL);
+        }
+
+        // 5. Détruire le VkDevice
+        vkDestroyDevice(v->device, NULL);
+    }
+
+    // 6. Détruire la surface et l'instance en tout dernier
+    if (v->surface != VK_NULL_HANDLE) {
+        vkDestroySurfaceKHR(v->instance, v->surface, NULL);
+    }
+    if (v->instance != VK_NULL_HANDLE) {
+        vkDestroyInstance(v->instance, NULL);
+    }
+
+    memset(v, 0, sizeof(mg_vulkan));
+}
+
+
+
+
+
+
+
+
+
+
+
 // ============================================================================
 // 2. INITIALISATION GPU + DEVICE + COMMAND POOL (INTERNE)
 // ============================================================================
 
-static void mg_init_device_and_pool(mg_vulkan* v)
+static void mg_vulkan_device_and_pool(mg_vulkan* v)
 {
     // A. Sélection du GPU
     uint32_t deviceCount = 0;
@@ -183,12 +231,18 @@ static void mg_init_device_and_pool(mg_vulkan* v)
     v->graphicsQueueFamily = familyIndex;
 }
 
+
+
+
+
+
+
 // ============================================================================
 // 3. ATTACHEMENT DE LA SURFACE PAR OS
 // ============================================================================
 
 #ifdef _WIN32
-void mg_attach_win32(HWND hwnd)
+void mg_vulkan_attach_win32(HWND hwnd)
 {
     mg_vulkan* v = &V;
     VkWin32SurfaceCreateInfoKHR createInfo = {
@@ -200,25 +254,27 @@ void mg_attach_win32(HWND hwnd)
         fprintf(stderr, "Echec creation surface Win32\n");
         exit(1);
     }
-    mg_init_device_and_pool(v);
+    mg_vulkan_device_and_pool(v);
 }
 #endif
+
+
 
 // ============================================================================
 // 4. SWAPCHAIN & FRAME
 // ============================================================================
 
-static void mg_recreate_swapchain(mg_vulkan* v, mg_swapchain* sc, uint32_t width, uint32_t height)
+static void mg_swapchain_recreate(mg_vulkan* v, mg_swapchain* sc, uint32_t width, uint32_t height)
 {
     // Si la fenêtre est minimisée (taille 0x0), on met le rendu en pause
     if (width == 0 || height == 0) return;
 
     vkDeviceWaitIdle(v->device);
-    mg_destroy_swapchain(sc);
-    mg_create_swapchain(v, sc, width, height);
+    mg_swapchain_destroy(sc);
+    mg_swapchain_create(v, sc, width, height);
 }
 
-void mg_create_swapchain(mg_vulkan* v, mg_swapchain* sc, uint32_t width, uint32_t height)
+void mg_swapchain_create(mg_vulkan* v, mg_swapchain* sc, uint32_t width, uint32_t height)
 {
     sc->device = v->device;
 
@@ -262,16 +318,23 @@ void mg_create_swapchain(mg_vulkan* v, mg_swapchain* sc, uint32_t width, uint32_
     if (oldSwapchain != VK_NULL_HANDLE) {
         for (uint32_t i = 0; i < sc->imageCount; i++) {
             vkDestroyImageView(v->device, sc->swapchainImageViews[i], nullptr);
+            vkDestroySemaphore(v->device, sc->renderFinishedSems[i], nullptr);
         }
         free(sc->swapchainImageViews);
         free(sc->swapchainImages);
+        free(sc->renderFinishedSems);
         vkDestroySwapchainKHR(v->device, oldSwapchain, nullptr);
     }
 
     vkGetSwapchainImagesKHR(v->device, sc->swapchain, &sc->imageCount, nullptr);
     sc->swapchainImages = malloc(sizeof(VkImage) * sc->imageCount);
     sc->swapchainImageViews = malloc(sizeof(VkImageView) * sc->imageCount);
+    sc->renderFinishedSems = malloc(sizeof(VkSemaphore) * sc->imageCount);
     vkGetSwapchainImagesKHR(v->device, sc->swapchain, &sc->imageCount, sc->swapchainImages);
+
+    VkSemaphoreCreateInfo semInfo = {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO
+    };
 
     for (uint32_t i = 0; i < sc->imageCount; i++) {
         VkImageViewCreateInfo viewInfo = {
@@ -282,22 +345,28 @@ void mg_create_swapchain(mg_vulkan* v, mg_swapchain* sc, uint32_t width, uint32_
             .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 }
         };
         vkCreateImageView(v->device, &viewInfo, nullptr, &sc->swapchainImageViews[i]);
+        vkCreateSemaphore(v->device, &semInfo, nullptr, &sc->renderFinishedSems[i]);
     }
 }
 
-void mg_init_frame(mg_vulkan* v, mg_frame* fr)
+
+void mg_swapchain_destroy(mg_swapchain* sc)
 {
-    memset(fr, 0, sizeof(mg_frame));
-    VkCommandBufferAllocateInfo allocInfo = {
-    .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-    .commandPool = v->commandPool,
-    .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-    .commandBufferCount = 1
-    };
-    vkAllocateCommandBuffers(v->device, &allocInfo, &fr->commandBuffer);
+    if (sc->swapchain != VK_NULL_HANDLE) {
+        for (uint32_t i = 0; i < sc->imageCount; i++) {
+            vkDestroyImageView(sc->device, sc->swapchainImageViews[i], nullptr);
+            vkDestroySemaphore(sc->device, sc->renderFinishedSems[i], nullptr);
+        }
+        free(sc->swapchainImageViews);
+        free(sc->swapchainImages);
+        free(sc->renderFinishedSems);
+
+        vkDestroySwapchainKHR(sc->device, sc->swapchain, nullptr);
+        sc->swapchain = VK_NULL_HANDLE;
+    }
 }
 
-void mg_init_frames(mg_vulkan* v) {
+void mg_frames_init(mg_vulkan* v) {
     // 1. Allocation des 2 CommandBuffers d'un seul coup
     VkCommandBuffer cmds[MAX_FRAMES_IN_FLIGHT];
     VkCommandBufferAllocateInfo cmdAllocInfo = {
@@ -319,97 +388,33 @@ void mg_init_frames(mg_vulkan* v) {
     for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
         v->frames[i].commandBuffer = cmds[i];
         vkCreateSemaphore(v->device, &semInfo, NULL, &v->frames[i].imageAvailableSem);
-        vkCreateSemaphore(v->device, &semInfo, NULL, &v->frames[i].renderFinishedSem);
+       
         vkCreateFence(v->device, &fenceInfo, NULL, &v->frames[i].inFlightFence);
+        v->frames[i].pipeline_state = PIPELINE_NONE;
     }
     v->currentFrame = 0;
 }
 
-void mg_destroy_frames(mg_vulkan* v) {
+void mg_frames_destroy(mg_vulkan* v) {
     for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
         if (v->frames[i].inFlightFence)     vkDestroyFence(v->device, v->frames[i].inFlightFence, NULL);
-        if (v->frames[i].renderFinishedSem) vkDestroySemaphore(v->device, v->frames[i].renderFinishedSem, NULL);
+       
         if (v->frames[i].imageAvailableSem) vkDestroySemaphore(v->device, v->frames[i].imageAvailableSem, NULL);
     }
     // Note : Les CommandBuffers sont automatiquement libérés lors de vkDestroyCommandPool
 }
 
+
+
+
+
+
+
+
+
 // ============================================================================
-// 5. NETTOYAGE
+// 5. DEPTH BUFFER
 // ============================================================================
-void mg_destroy_swapchain(mg_swapchain* sc)
-{
-    if (!sc || sc->device == VK_NULL_HANDLE) return;
-    vkDeviceWaitIdle(sc->device);
-    for (uint32_t i = 0; i < sc->imageCount; i++) {
-    vkDestroyImageView(sc->device, sc->swapchainImageViews[i], nullptr);
-    }
-    free(sc->swapchainImageViews);
-    free(sc->swapchainImages);
-    if (sc->swapchain) vkDestroySwapchainKHR(sc->device, sc->swapchain, nullptr);
-    memset(sc, 0, sizeof(mg_swapchain));
-}
-
-void mg_close_vulkan(void)
-{
-    mg_destroy_frames(&V);
-    mg_destroy_swapchain(&Vswapchain);
-    
-    mg_vulkan* v = &V;
-
-    if (v->device != VK_NULL_HANDLE) {
-        // 1. Attendre que le GPU ait fini tout travail en cours
-        vkDeviceWaitIdle(v->device);
-
-        // 2. Détruire ImGui et son DescriptorPool AVANT le device
-        if (v->imguiPool != VK_NULL_HANDLE) {
-            mg_gui_shutdown_vulkan();
-            vkDestroyDescriptorPool(v->device, v->imguiPool, NULL);
-        }
-
-        // 3. Détruire le CommandPool (et ta swapchain/sémaphores si ce n'est pas déjà fait)
-        if (v->commandPool != VK_NULL_HANDLE) {
-            vkDestroyCommandPool(v->device, v->commandPool, NULL);
-        }
-
-        // 4. Enfin, détruire le VkDevice lui-même
-        vkDestroyDevice(v->device, NULL);
-    }
-
-    // 5. Détruire la surface et l'instance en tout dernier
-    if (v->surface != VK_NULL_HANDLE) {
-        vkDestroySurfaceKHR(v->instance, v->surface, NULL);
-    }
-    if (v->instance != VK_NULL_HANDLE) {
-        vkDestroyInstance(v->instance, NULL);
-    }
-
-    memset(v, 0, sizeof(mg_vulkan));
-}
-
-void mg_tv_init(mg_vulkan* v, VkFormat swapchainFormat);
-void mg_vulkan_startup(uint32_t w,uint32_t h)
-{
-    mg_vulkan* v = &V;
-    mg_create_swapchain(v,&Vswapchain,w,h);
-    mg_init_frame(v,&Vframe);
-    mg_init_imgui_vulkan(v, &Vswapchain);
-    mg_init_frames(v);
-    mg_tv_init(v, Vswapchain.swapchainFormat);
-}
-
-sn_Interface *pinterface;
-typedef struct {
-    float pos[2];   // wfX, wfY
-    float scale[2]; // aspectH, aspectV
-} QuadPushConstants;
-
-typedef struct {
-    VkDescriptorSetLayout descSetLayout;
-    VkDescriptorSet descSet;
-    VkPipelineLayout pipelineLayout;
-    VkPipeline pipeline;
-} mg_quad_pipeline;
 
 void mg_create_depth_buffer(mg_vulkan* v, mg_swapchain* sc) {
     sc->depthFormat = VK_FORMAT_D32_SFLOAT; // Format float 32 bits standard supporté partout
@@ -457,6 +462,21 @@ void mg_destroy_depth_buffer(mg_vulkan* v, mg_swapchain* sc) {
     sc->depthImage = VK_NULL_HANDLE;
 }
 
+
+
+
+
+
+
+
+
+
+
+
+// ============================================================================
+// HELPERS
+// ============================================================================
+
 static void mg_immediate_submit(mg_vulkan* v, void (*record_fn)(VkCommandBuffer cmd, void* userData), void* userData) {
     VkCommandBufferAllocateInfo allocInfo = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
@@ -493,7 +513,7 @@ static void mg_immediate_submit(mg_vulkan* v, void (*record_fn)(VkCommandBuffer 
     vkFreeCommandBuffers(v->device, v->commandPool, 1, &cmd);
 }
 
-static void record_buffer_copy(VkCommandBuffer cmd, void* userData) {
+static void helper_record_buffer_copy(VkCommandBuffer cmd, void* userData) {
     BufferCopyCtx* ctx = (BufferCopyCtx*)userData;
     VkBufferCopy region = { .srcOffset = 0, .dstOffset = 0, .size = ctx->size };
     vkCmdCopyBuffer(cmd, ctx->src, ctx->dst, 1, &region);
@@ -521,7 +541,7 @@ bool mg_vram_create_buffer(mg_vulkan* v, const void* data, VkDeviceSize size,
     memcpy(mapped, data, (size_t)size);
 
     BufferCopyCtx ctx = { .src = stagingBuf, .dst = *outVramBuffer, .size = size };
-    mg_immediate_submit(v, record_buffer_copy, &ctx);
+    mg_immediate_submit(v, helper_record_buffer_copy, &ctx);
 
     // 4. Nettoyage immédiat du staging temporaire !
     vkDestroyBuffer(v->device, stagingBuf, NULL);
@@ -529,7 +549,7 @@ bool mg_vram_create_buffer(mg_vulkan* v, const void* data, VkDeviceSize size,
     return true;
 }
 
-static void record_image_copy(VkCommandBuffer cmd, void* userData) {
+static void helper_record_image_copy(VkCommandBuffer cmd, void* userData) {
     ImageCopyCtx* ctx = (ImageCopyCtx*)userData;
 
     // A. Transition UNDEFINED -> TRANSFER_DST_OPTIMAL
@@ -597,7 +617,7 @@ bool mg_vram_create_texture(mg_vulkan* v, const void* rgbaPixels, uint32_t width
     memcpy(mapped, rgbaPixels, (size_t)size);
 
     ImageCopyCtx ctx = { .srcBuffer = stagingBuf, .dstImage = *outImage, .width = width, .height = height };
-    mg_immediate_submit(v, record_image_copy, &ctx);
+    mg_immediate_submit(v, helper_record_image_copy, &ctx);
 
     vkDestroyBuffer(v->device, stagingBuf, NULL);
     mg_heap_reset(&v->stagingLoadHeap);
@@ -635,7 +655,125 @@ static VkShaderModule load_shader_module(VkDevice device, const char* path) {
     return mod;
 }
 
+bool mg_load_shader_source(const char* filepath, char* outBuffer, size_t bufferSize) {
+    if (!filepath || !outBuffer || bufferSize == 0) {
+        return false;
+    }
 
+    FILE* file = fopen(filepath, "rb"); // "rb" évite les décalages de taille avec les \r\n sous Windows
+    if (!file) {
+        outBuffer[0] = '\0';
+        return false;
+    }
+
+    // Mesurer la taille du fichier
+    fseek(file, 0, SEEK_END);
+    long fileSize = ftell(file);
+    rewind(file);
+
+    if (fileSize < 0) {
+        fclose(file);
+        outBuffer[0] = '\0';
+        return false;
+    }
+
+    // Tronquer proprement si le fichier dépasse la capacité de liveFragSource
+    size_t toRead = (size_t)fileSize;
+    if (toRead >= bufferSize) {
+        toRead = bufferSize - 1;
+    }
+
+    size_t bytesRead = fread(outBuffer, 1, toRead, file);
+    outBuffer[bytesRead] = '\0'; // Indispensable pour ImGui::InputTextMultiline
+
+    fclose(file);
+    return true;
+}
+
+#include <shaderc/shaderc.h>
+
+static VkShaderModule compile_glsl_live(VkDevice device, const char* source, shaderc_shader_kind kind, const char* name) {
+    shaderc_compiler_t compiler = shaderc_compiler_initialize();
+    shaderc_compile_options_t options = shaderc_compile_options_initialize();
+    
+    // Optionnel : optimiser les performances du shader
+    shaderc_compile_options_set_optimization_level(options, shaderc_optimization_level_performance);
+
+    // Compilation directe de la chaîne GLSL vers SPIR-V en mémoire
+    shaderc_compilation_result_t result = shaderc_compile_into_spv(
+        compiler,
+        source,
+        strlen(source),
+        kind, // shaderc_vertex_shader ou shaderc_fragment_shader
+        name,
+        "main",
+        options
+    );
+
+    if (shaderc_result_get_compilation_status(result) != shaderc_compilation_status_success) {
+        fprintf(stderr, "Erreur shader (%s) :\n%s\n", name, shaderc_result_get_error_message(result));
+        shaderc_result_release(result);
+        shaderc_compile_options_release(options);
+        shaderc_compiler_release(compiler);
+        return VK_NULL_HANDLE;
+    }
+
+    // Création immédiate du VkShaderModule à partir du buffer mémoire
+    VkShaderModuleCreateInfo info = {
+        .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        .codeSize = shaderc_result_get_length(result),
+        .pCode = (const uint32_t*)shaderc_result_get_bytes(result)
+    };
+
+    VkShaderModule mod = VK_NULL_HANDLE;
+    vkCreateShaderModule(device, &info, NULL, &mod);
+
+    // Nettoyage mémoire du compilateur
+    shaderc_result_release(result);
+    shaderc_compile_options_release(options);
+    shaderc_compiler_release(compiler);
+
+    return mod;
+}
+
+//VkShaderModule vertMod = compile_glsl_live(v->device, vert_src, shaderc_vertex_shader, "quad.vert");
+//VkShaderModule fragMod = compile_glsl_live(v->device, frag_src, shaderc_fragment_shader, "quad.frag");
+
+// ============================================================================
+// DEMO
+// ============================================================================
+
+
+void mg_tv_init(mg_vulkan* v, VkFormat swapchainFormat);
+void mg_tv_close(mg_vulkan* v);
+
+void mg_vulkan_startup(uint32_t w,uint32_t h)
+{
+    mg_vulkan* v = &V;
+    mg_swapchain_create(v,&Vswapchain,w,h);
+    mg_init_imgui_vulkan(v, &Vswapchain);
+    mg_frames_init(v);
+    mg_tv_init(v, Vswapchain.swapchainFormat);
+}
+
+void mg_vulkan_ending(void)
+{
+    mg_vulkan* v = &V;
+    mg_tv_close(v);
+}
+
+sn_Interface *pinterface;
+typedef struct {
+    float pos[2];   // wfX, wfY
+    float scale[2]; // aspectH, aspectV
+} QuadPushConstants;
+
+typedef struct {
+    VkDescriptorSetLayout descSetLayout;
+    VkDescriptorSet descSet;
+    VkPipelineLayout pipelineLayout;
+    VkPipeline pipeline;
+} mg_quad_pipeline;
 
 void mg_tv_init(mg_vulkan* v, VkFormat swapchainFormat) {
     // 1. Initialisation des 4 tas mémoire GPU
@@ -707,11 +845,148 @@ void mg_tv_init(mg_vulkan* v, VkFormat swapchainFormat) {
         .colorFormat = swapchainFormat,
         .enableBlend = true
     };
-    v->tvPipeline = mg_pipeline_create(v->device, &pipeDesc);
+    v->pipelines[0] = mg_pipeline_create(v->device, &pipeDesc);
 
     vkDestroyShaderModule(v->device, fragMod, NULL);
     vkDestroyShaderModule(v->device, vertMod, NULL);
+
+    if (!mg_load_shader_source("shaders/tv.frag", v->liveFragSource, sizeof(v->liveFragSource))) {
+    // Fallback par défaut si le fichier n'existe pas encore
+    snprintf(v->liveFragSource, sizeof(v->liveFragSource),
+        "#version 450\n"
+        "layout(location = 0) in vec2 vUV;\n"
+        "layout(location = 0) out vec4 outColor;\n"
+        "layout(set = 0, binding = 0) uniform sampler2D uTex;\n"
+        "void main() {\n"
+        "    outColor = texture(uTex, vUV);\n"
+        "}\n"
+    );
+    }
 }
+
+void mg_tv_close(mg_vulkan* v)
+{
+    if (!v || v->device == VK_NULL_HANDLE) return;
+
+    vkDeviceWaitIdle(v->device);
+    
+    if (v->dead_pipeline != VK_NULL_HANDLE) {
+    vkDestroyPipeline(v->device, v->dead_pipeline, NULL);
+    v->dead_pipeline = VK_NULL_HANDLE;
+}
+    // 1. Détruire le pipeline et son layout
+    if (v->pipelines[0] != VK_NULL_HANDLE) vkDestroyPipeline(v->device, v->pipelines[0], NULL);
+    mg_layout_destroy(v->device, &v->tvLayout);
+    v->pipelines[0]  = VK_NULL_HANDLE;
+    
+    // 2. Détruire le sampler, l'imageView et l'image TV
+    if (v->tvSampler != VK_NULL_HANDLE)   vkDestroySampler(v->device, v->tvSampler, NULL);
+    if (v->tvImageView != VK_NULL_HANDLE) vkDestroyImageView(v->device, v->tvImageView, NULL);
+    if (v->tvImage != VK_NULL_HANDLE)     vkDestroyImage(v->device, v->tvImage, NULL);
+
+    // 3. Détruire le buffer du Frame Ring AVANT de libérer uploadHeap !
+    mg_ring_destroy(&v->frameRing, v->device);
+
+    // 4. Libérer tous les tas mémoire GPU (vkFreeMemory)
+    mg_heap_destroy(&v->vramBufferHeap);
+    mg_heap_destroy(&v->vramTextureHeap);
+    mg_heap_destroy(&v->swapchainDepthHeap);
+    mg_heap_destroy(&v->uploadHeap);
+
+    
+    v->tvSampler   = VK_NULL_HANDLE;
+    v->tvImageView = VK_NULL_HANDLE;
+    v->tvImage     = VK_NULL_HANDLE;
+}
+
+VkShaderModule mg_compile_glsl_module(
+    VkDevice device,
+    const char* sourceCode,
+    shaderc_shader_kind kind, // shaderc_fragment_shader ou shaderc_vertex_shader
+    char* errorOut,
+    size_t errorOutSize)
+{
+    shaderc_compiler_t compiler = shaderc_compiler_initialize();
+    shaderc_compile_options_t options = shaderc_compile_options_initialize();
+    shaderc_compile_options_set_optimization_level(options, shaderc_optimization_level_performance);
+
+    shaderc_compilation_result_t result = shaderc_compile_into_spv(
+        compiler, sourceCode, strlen(sourceCode), kind, "live_shader.frag", "main", options
+    );
+
+    VkShaderModule module = VK_NULL_HANDLE;
+    if (shaderc_result_get_compilation_status(result) != shaderc_compilation_status_success) {
+        if (errorOut && errorOutSize > 0) {
+            snprintf(errorOut, errorOutSize, "%s", shaderc_result_get_error_message(result));
+        }
+    } else {
+        if (errorOut && errorOutSize > 0) errorOut[0] = '\0';
+
+        VkShaderModuleCreateInfo createInfo = {
+            .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+            .codeSize = shaderc_result_get_length(result),
+            .pCode = (const uint32_t*)shaderc_result_get_bytes(result)
+        };
+        vkCreateShaderModule(device, &createInfo, NULL, &module);
+    }
+
+    shaderc_result_release(result);
+    shaderc_compile_options_release(options);
+    shaderc_compiler_release(compiler);
+    return module;
+}
+
+bool mg_cant_compile(mg_vulkan* v){
+     for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
+            if(v->frames[i].pipeline_state != PIPELINE_USED)return true;
+        }
+        return false;
+}
+
+void mg_trigger_shader_compile(mg_vulkan* v,uint32_t pslot) {
+    
+    if(mg_cant_compile(v))return;
+
+    if(v->dead_pipeline)
+    {
+        vkDestroyPipeline(v->device, v->dead_pipeline, NULL);
+        v->dead_pipeline = VK_NULL_HANDLE;
+    }
+ 
+    VkShaderModule newFrag = mg_compile_glsl_module(
+        v->device, v->liveFragSource, shaderc_fragment_shader,
+        v->liveShaderError, sizeof(v->liveShaderError)
+    );
+        
+    if (newFrag == VK_NULL_HANDLE) return; // Erreur affichée dans ImGui, l'ancien pipeline reste actif
+
+    VkShaderModule vertMod = load_shader_module(v->device, "quad.vert.spv");
+    mg_pipeline_desc pipeDesc = {
+        .layout = &v->tvLayout,
+        .vertShader = vertMod,
+        .fragShader = newFrag,
+        .colorFormat = Vswapchain.swapchainFormat,
+        .enableBlend = true
+    };
+
+    VkPipeline newPipe = mg_pipeline_create(v->device, &pipeDesc);
+    vkDestroyShaderModule(v->device, vertMod, NULL);
+    vkDestroyShaderModule(v->device, newFrag, NULL);
+
+    if (newPipe != VK_NULL_HANDLE) {
+        v->dead_pipeline = v->pipelines[pslot];
+        v->pipelines[pslot] = newPipe;
+        for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
+            v->frames[i].pipeline_state = PIPELINE_LIST_MODIFIED;
+        }
+    }
+}
+
+// ============================================================================
+// NEXT FRAME
+// ============================================================================
+void mg_gui_draw_shader_editor(mg_vulkan* v);
+
 
 void mg_vulkan_next_frame(uint32_t win_width, uint32_t win_height) {
     mg_vulkan* v = &V;
@@ -723,7 +998,7 @@ void mg_vulkan_next_frame(uint32_t win_width, uint32_t win_height) {
     }
 
     if (win_width != sc->swapchainExtent.width || win_height != sc->swapchainExtent.height) {
-        mg_recreate_swapchain(v, sc, win_width, win_height);
+        mg_swapchain_recreate(v, sc, win_width, win_height);
         return;
     }
 
@@ -745,7 +1020,7 @@ void mg_vulkan_next_frame(uint32_t win_width, uint32_t win_height) {
     );
 
     if (res == VK_ERROR_OUT_OF_DATE_KHR) {
-        mg_recreate_swapchain(v, sc, win_width, win_height);
+        mg_swapchain_recreate(v, sc, win_width, win_height);
         return;
     }
 
@@ -774,6 +1049,7 @@ void mg_vulkan_next_frame(uint32_t win_width, uint32_t win_height) {
     mg_tick();
     mg_gui_new_frame();
     mg_gui_draw_ui();
+    mg_gui_draw_shader_editor(v);
 
     VkCommandBuffer cmd = frame->commandBuffer;
     vkResetCommandBuffer(cmd, 0);
@@ -785,50 +1061,45 @@ void mg_vulkan_next_frame(uint32_t win_width, uint32_t win_height) {
     vkBeginCommandBuffer(cmd, &beginInfo);
 
   if (g_tv_vram.dirty) {
-                                                g_tv_vram.dirty = false;
-                                                size_t bytes = TV_WIDTH * TV_HEIGHT * sizeof(uint32_t);
-                                                mg_frame_alloc upload = mg_ring_alloc_raw(&v->frameRing, bytes, 16);
-                                                memcpy(upload.cpuPtr, g_tv_vram.pixels, bytes);
+                        g_tv_vram.dirty = false;
+                        size_t bytes = TV_WIDTH * TV_HEIGHT * sizeof(uint32_t);
+                        mg_frame_alloc upload = mg_ring_alloc_raw(&v->frameRing, bytes, 16);
+                        memcpy(upload.cpuPtr, g_tv_vram.pixels, bytes);
 
-                                                VkImageMemoryBarrier2 toTransfer = {
-                                                    .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-                                                    .srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                                                    .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
-                                                    .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                                                    .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-                                                    .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                                    .image = v->tvImage,
-                                                    .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 }
-                                                };
-                                                VkDependencyInfo dep1 = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &toTransfer };
-                                                vkCmdPipelineBarrier2(cmd, &dep1);
+                        VkImageMemoryBarrier2 toTransfer = {
+                            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                            .srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                            .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+                            .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                            .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+                            .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                            .image = v->tvImage,
+                            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 }
+                        };
+                        VkDependencyInfo dep1 = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &toTransfer };
+                        vkCmdPipelineBarrier2(cmd, &dep1);
 
-                                                VkBufferImageCopy region = {
-                                                    .bufferOffset = upload.dynamicOffset,
-                                                    .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
-                                                    .imageExtent = { TV_WIDTH, TV_HEIGHT, 1 }
-                                                };
-                                                vkCmdCopyBufferToImage(cmd, v->frameRing.buffer, v->tvImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+                        VkBufferImageCopy region = {
+                            .bufferOffset = upload.dynamicOffset,
+                            .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+                            .imageExtent = { TV_WIDTH, TV_HEIGHT, 1 }
+                        };
+                        vkCmdCopyBufferToImage(cmd, v->frameRing.buffer, v->tvImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
 
-                                                VkImageMemoryBarrier2 toShader = {
-                                                    .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-                                                    .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
-                                                    .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                                                    .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                                                    .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
-                                                    .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                                    .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                                    .image = v->tvImage,
-                                                    .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 }
-                                                };
-                                                VkDependencyInfo dep2 = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &toShader };
-                                                vkCmdPipelineBarrier2(cmd, &dep2);
-                                            }
-
-
-
-
-
+                        VkImageMemoryBarrier2 toShader = {
+                            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                            .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+                            .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                            .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                            .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+                            .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                            .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                            .image = v->tvImage,
+                            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 }
+                        };
+                        VkDependencyInfo dep2 = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &toShader };
+                        vkCmdPipelineBarrier2(cmd, &dep2);
+                    }
 
 
     VkClearValue clearColor = { .color = {{ 0.10f, 0.11f, 0.13f, 1.0f }} }; // Fond gris foncé
@@ -848,26 +1119,31 @@ void mg_vulkan_next_frame(uint32_t win_width, uint32_t win_height) {
         .pColorAttachments = &colorAttachment
     };
 
-   
+        // 1. AVANT vkCmdBeginRendering : UNDEFINED -> COLOR_ATTACHMENT_OPTIMAL
+        VkImageMemoryBarrier2 barrierToRender = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            .srcAccessMask = 0,
+            .dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+            .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .image = sc->swapchainImages[imageIndex],
+            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 }
+        };
+        VkDependencyInfo depToRender = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .imageMemoryBarrierCount = 1,
+            .pImageMemoryBarriers = &barrierToRender
+        };
+        vkCmdPipelineBarrier2(cmd, &depToRender);
 
         vkCmdBeginRendering(cmd, &renderingInfo);
 
-
-
-
-
-
-
-
-
-
-
-
-
-
    
     
-                    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->tvPipeline);
+                    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->pipelines[0]);
+                    frame->pipeline_state = PIPELINE_USED;
 
                     VkViewport viewport = { 0.0f, 0.0f, (float)sc->swapchainExtent.width, (float)sc->swapchainExtent.height, 0.0f, 1.0f };
                     VkRect2D scissor = { {0, 0}, sc->swapchainExtent };
@@ -888,29 +1164,33 @@ void mg_vulkan_next_frame(uint32_t win_width, uint32_t win_height) {
 
                     vkCmdPushConstants(cmd, v->tvLayout.pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), &pc);
                     vkCmdDraw(cmd, 6, 1, 0, 0);
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-        
+  
     
     
-    // --> Dessin des fenêtres ImGui !
-    mg_gui_render(cmd);
+        // --> Dessin des fenêtres ImGui !
+        mg_gui_render(cmd);
     
-    vkCmdEndRendering(cmd);
+        vkCmdEndRendering(cmd);
+
+        // 3. APRÈS vkCmdEndRendering (et AVANT vkEndCommandBuffer) : COLOR_ATTACHMENT_OPTIMAL -> PRESENT_SRC_KHR
+        VkImageMemoryBarrier2 barrierToPresent = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT,
+            .dstAccessMask = 0,
+            .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+            .image = sc->swapchainImages[imageIndex],
+            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 }
+        };
+        VkDependencyInfo depToPresent = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .imageMemoryBarrierCount = 1,
+            .pImageMemoryBarriers = &barrierToPresent
+        };
+        vkCmdPipelineBarrier2(cmd, &depToPresent);
+
 
 
 
@@ -934,7 +1214,7 @@ void mg_vulkan_next_frame(uint32_t win_width, uint32_t win_height) {
     };
     VkSemaphoreSubmitInfo signalSemInfo = {
         .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-        .semaphore = frame->renderFinishedSem,
+        .semaphore = sc->renderFinishedSems[imageIndex],
         .stageMask = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT
     };
     VkSubmitInfo2 submitInfo = {
@@ -954,7 +1234,7 @@ void mg_vulkan_next_frame(uint32_t win_width, uint32_t win_height) {
     VkPresentInfoKHR presentInfo = {
         .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
         .waitSemaphoreCount = 1,
-        .pWaitSemaphores = &frame->renderFinishedSem,
+        .pWaitSemaphores = &sc->renderFinishedSems[imageIndex],
         .swapchainCount = 1,
         .pSwapchains = &sc->swapchain,
         .pImageIndices = &imageIndex
@@ -962,7 +1242,7 @@ void mg_vulkan_next_frame(uint32_t win_width, uint32_t win_height) {
 
     res = vkQueuePresentKHR(v->graphicsQueue, &presentInfo);
     if (res == VK_ERROR_OUT_OF_DATE_KHR || res == VK_SUBOPTIMAL_KHR) {
-        mg_recreate_swapchain(v, sc, win_width, win_height);
+        mg_swapchain_recreate(v, sc, win_width, win_height);
     }
 
     // 8. Passer à la frame suivante (0 -> 1 -> 0 -> 1...) SANS vkQueueWaitIdle !

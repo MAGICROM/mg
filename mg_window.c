@@ -8,6 +8,8 @@
 #include <math.h>
 #define SN_INTERFACE_H_IMPL_WIN32_SINGLETON
 #include "mg_interface.h"
+// Drapeau partagé pour arrêter proprement tous les threads à la fermeture
+volatile bool g_system_running = true;
 
 
 typedef struct {
@@ -50,7 +52,9 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
 
     switch (uMsg) {
     case WM_CLOSE:
+        g_system_running = false;
         window->running = false; // Signale au thread Vulkan de s'arrêter
+        Sleep(20);
         DestroyWindow(hWnd);
         break;
 
@@ -192,8 +196,8 @@ unsigned __stdcall vulkan_render_thread(void* arg) {
     HWND hwnd = (HWND)arg;
     WINDOW *win = has_hwnd(hwnd);
     // 1. Initialisation de Vulkan (Instance, Surface Win32, Device, Swapchain, ImGui Vulkan)
-    mg_open_vulkan();
-	mg_attach_win32(hwnd);
+    mg_vulkan_open();
+	mg_vulkan_attach_win32(hwnd);
     mg_vulkan_startup(win->width,win->height);
     
     // 2. Boucle de rendu continue (tourne même pendant le redimensionnement de fenêtre !)
@@ -202,7 +206,7 @@ unsigned __stdcall vulkan_render_thread(void* arg) {
     }
 
     // 3. Nettoyage Vulkan (vkDeviceWaitIdle puis destruction)
-    mg_close_vulkan();
+    mg_vulkan_close();
     return 0;
 }
 
@@ -226,8 +230,6 @@ unsigned __stdcall windows_msg_loop(void* arg) {
     return 0;
 }
 
-// Drapeau partagé pour arrêter proprement tous les threads à la fermeture
-volatile bool g_system_running = true;
 
 // ============================================================================
 // THREAD 3 : TV / GPU (VULKAN)
@@ -236,8 +238,8 @@ unsigned __stdcall tv_vulkan_thread(void* arg) {
     HWND hwnd = (HWND)arg;
     WINDOW* win = has_hwnd(hwnd);
 
-    mg_open_vulkan();
-    mg_attach_win32(hwnd);
+    mg_vulkan_open();
+    mg_vulkan_attach_win32(hwnd);
     mg_vulkan_startup(win->width, win->height);
 
     // Boucle de balayage TV (rafraîchit la VRAM tant que le système tourne)
@@ -245,7 +247,8 @@ unsigned __stdcall tv_vulkan_thread(void* arg) {
         mg_vulkan_next_frame(win->width, win->height);
     }
 
-    mg_close_vulkan();
+    mg_vulkan_ending();
+    mg_vulkan_close();
     return 0;
 }
 
@@ -270,7 +273,6 @@ void mg_test_vulkan(void) {
     // 2. Lancer le Thread TV (Vulkan)
     HANDLE hTvThread = (HANDLE)_beginthreadex(NULL, 0, tv_vulkan_thread, hwnd, 0, NULL);
 
-    g_system_running = true;
     // 3. Lancer le Thread Émulateur (CPU + Désassembleur)
     HANDLE hEmuThread = (HANDLE)_beginthreadex(NULL, 0, emulator_cpu_thread, NULL, 0, NULL);
 

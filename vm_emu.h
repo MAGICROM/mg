@@ -55,7 +55,7 @@ typedef enum {
     REG_A0, REG_A1, REG_A2, REG_A3, REG_A4, REG_A5, REG_A6, REG_A7,
     REG_M68K_PC, REG_SR, 
     // --- MOS 6502 ---
-    REG_6502_X, REG_6502_Y, REG_6502_A,
+    REG_6502_X, REG_6502_Y, REG_6502_A, REG_6502_S,
     // --- Arduino AVR ---
     REG_AVR_R0,  REG_AVR_R1,  REG_AVR_R2,  REG_AVR_R3,  REG_AVR_R4,  REG_AVR_R5,  REG_AVR_R6,  REG_AVR_R7,
     REG_AVR_R8,  REG_AVR_R9,  REG_AVR_R10, REG_AVR_R11, REG_AVR_R12, REG_AVR_R13, REG_AVR_R14, REG_AVR_R15,
@@ -601,7 +601,8 @@ typedef enum {
     OPER_ADDR,
     OPER_MEM,
     OPER_MEM_PREDEC,
-    OPER_MEM_POSTINC
+    OPER_MEM_POSTINC,
+    OPER_MEM_IND
 } OperandType;
 
 typedef enum {
@@ -638,7 +639,7 @@ typedef enum {
     ENC_6502_IMM,
     ENC_6502_ZP,
     ENC_6502_ZPX,
-    ENC_6502_ZPY,   
+    ENC_6502_ZPY,   // Zero Page,Y : $zp,Y (2 octets, pour ldx / stx)
     ENC_6502_ABSX,
     ENC_6502_ABSY,
     ENC_6502_A,
@@ -647,7 +648,9 @@ typedef enum {
     ENC_6502_SR,
     ENC_6502_C_0,
     ENC_6502_C_1,
-    
+    ENC_6502_SP,    // Registre pointeur de pile S (pour tsx / txs)
+    ENC_6502_INDX,  // Indexed Indirect : ($zp,X) (2 octets)
+    ENC_6502_INDY,  // Indirect Indexed : ($zp),Y (2 octets)
     ENC_AVR_REL12,
     ENC_AVR_REL7,
     ENC_AVR_RD16,

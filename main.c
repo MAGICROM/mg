@@ -10,7 +10,6 @@
 
 #include "decomp_dream.h"
 
-
 static VARIABLE lift_operand(const OPERAND *op, uint8_t size, uint8_t ptr_size,
                              bool deref, bool is_jump_target,
                              Instructions *ir, uint16_t *tmp_cnt, VARIABLE *out_ea) {
@@ -4383,7 +4382,7 @@ const char *arch_name(ArchType a) {
 #include "mp_thread.h"
 
 mg_tv_vram g_tv_vram;
-extern volatile bool g_system_running;
+extern bool volatile g_system_running;
 
 void mg_test_vulkan(void);
 void mg_ex_main(void)
@@ -4506,6 +4505,7 @@ void mg_ex_main(void)
     // Passe 2 : Boucle d'affichage
     print_ir_vector(sample_code, &vec);*/
 
+    printf("MIRE START");
     uint8_t frame = 0;
     while (g_system_running) {
     for (int y = 0; y < TV_HEIGHT; y++) {
@@ -4519,7 +4519,8 @@ void mg_ex_main(void)
     g_tv_vram.dirty = true;
     frame++;
     mp_sleep_ms(16);
-}
+    }
+    printf("MIRE END");
 
 }
 
