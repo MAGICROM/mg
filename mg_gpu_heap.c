@@ -147,6 +147,28 @@ bool mg_heap_bind_image(mg_gpu_heap* heap, VkImage image, VkDeviceSize* outOffse
     return true;
 }
 
+// ============================================================================
+// IMPLÉMENTATION DES BUFFERS & TEXTURES AVEC SUIVI DE BARRIÈRES
+// ============================================================================
+
+bool mg_buffer_create(
+    mg_gpu_heap* heap,
+    VkDeviceSize size,
+    VkBufferUsageFlags usage,
+    mg_buffer* outBuf
+) {
+    if (!heap || !outBuf || size == 0) return false;
+    outBuf->handle = VK_NULL_HANDLE;
+    outBuf->size = size;
+    outBuf->heapOffset = 0;
+    outBuf->mapped = NULL;
+
+    return mg_heap_create_buffer(
+        heap, size, usage,
+        &outBuf->handle, &outBuf->heapOffset, &outBuf->mapped
+    );
+}
+
 void mg_heap_destroy(mg_gpu_heap* heap) {
     if (!heap || heap->device == VK_NULL_HANDLE) return;
     if (heap->mapped) {
@@ -156,6 +178,217 @@ void mg_heap_destroy(mg_gpu_heap* heap) {
         vkFreeMemory(heap->device, heap->memory, NULL);
     }
     memset(heap, 0, sizeof(mg_gpu_heap));
+}
+
+void mg_buffer_destroy(VkDevice device, mg_buffer* buf) {
+    if (!buf) return;
+    if (buf->handle != VK_NULL_HANDLE) {
+        vkDestroyBuffer(device, buf->handle, NULL);
+        buf->handle = VK_NULL_HANDLE;
+    }
+    buf->mapped = NULL;
+    buf->size = 0;
+    buf->heapOffset = 0;
+}
+
+static bool mg_is_depth_format(VkFormat format) {
+    return (format == VK_FORMAT_D32_SFLOAT ||
+            format == VK_FORMAT_D32_SFLOAT_S8_UINT ||
+            format == VK_FORMAT_D24_UNORM_S8_UINT ||
+            format == VK_FORMAT_D16_UNORM ||
+            format == VK_FORMAT_D16_UNORM_S8_UINT);
+}
+
+bool mg_texture_create(mg_gpu_heap* heap, const mg_texture_desc* desc, mg_texture* outTex) {
+    if (!heap || !desc || !outTex || desc->width == 0 || desc->height == 0) return false;
+
+    outTex->image = VK_NULL_HANDLE;
+    outTex->view = VK_NULL_HANDLE;
+    outTex->sampler = VK_NULL_HANDLE;
+    outTex->heapOffset = 0;
+    outTex->width = desc->width;
+    outTex->height = desc->height;
+    outTex->format = desc->format;
+    outTex->currentLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    outTex->aspectMask = mg_is_depth_format(desc->format)
+        ? VK_IMAGE_ASPECT_DEPTH_BIT
+        : VK_IMAGE_ASPECT_COLOR_BIT;
+
+    VkImageCreateInfo imgInfo = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .imageType = VK_IMAGE_TYPE_2D,
+        .format = desc->format,
+        .extent = { desc->width, desc->height, 1 },
+        .mipLevels = 1,
+        .arrayLayers = 1,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage = desc->usage,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED
+    };
+
+    if (vkCreateImage(heap->device, &imgInfo, NULL, &outTex->image) != VK_SUCCESS) {
+        return false;
+    }
+
+    if (!mg_heap_bind_image(heap, outTex->image, &outTex->heapOffset)) {
+        mg_texture_destroy(heap->device, outTex);
+        return false;
+    }
+
+    VkImageViewCreateInfo viewInfo = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+        .image = outTex->image,
+        .viewType = VK_IMAGE_VIEW_TYPE_2D,
+        .format = desc->format,
+        .subresourceRange = {
+            .aspectMask = outTex->aspectMask,
+            .baseMipLevel = 0,
+            .levelCount = 1,
+            .baseArrayLayer = 0,
+            .layerCount = 1
+        }
+    };
+
+    if (vkCreateImageView(heap->device, &viewInfo, NULL, &outTex->view) != VK_SUCCESS) {
+        mg_texture_destroy(heap->device, outTex);
+        return false;
+    }
+
+    if (desc->createSampler) {
+        VkFilter filter = desc->filter ? desc->filter : VK_FILTER_NEAREST;
+        VkSamplerAddressMode addr = desc->addressMode ? desc->addressMode : VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+
+        VkSamplerCreateInfo sampInfo = {
+            .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+            .magFilter = filter,
+            .minFilter = filter,
+            .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+            .addressModeU = addr,
+            .addressModeV = addr,
+            .addressModeW = addr,
+            .maxAnisotropy = 1.0f,
+            .borderColor = VK_BORDER_COLOR_INT_OPAQUE_BLACK
+        };
+
+        if (vkCreateSampler(heap->device, &sampInfo, NULL, &outTex->sampler) != VK_SUCCESS) {
+            mg_texture_destroy(heap->device, outTex);
+            return false;
+        }
+    }
+
+    return true;
+}
+
+void mg_texture_destroy(VkDevice device, mg_texture* tex) {
+    if (!tex) return;
+    if (tex->sampler != VK_NULL_HANDLE) {
+        vkDestroySampler(device, tex->sampler, NULL);
+        tex->sampler = VK_NULL_HANDLE;
+    }
+    if (tex->view != VK_NULL_HANDLE) {
+        vkDestroyImageView(device, tex->view, NULL);
+        tex->view = VK_NULL_HANDLE;
+    }
+    if (tex->image != VK_NULL_HANDLE) {
+        vkDestroyImage(device, tex->image, NULL);
+        tex->image = VK_NULL_HANDLE;
+    }
+    tex->currentLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+}
+
+static void mg_layout_to_stage_access(
+    VkImageLayout layout,
+    bool isSrc,
+    VkPipelineStageFlags2* outStage,
+    VkAccessFlags2* outAccess
+) {
+    switch (layout) {
+        case VK_IMAGE_LAYOUT_UNDEFINED:
+            *outStage = isSrc ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+            *outAccess = 0;
+            break;
+
+        case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:
+            *outStage = VK_PIPELINE_STAGE_2_COPY_BIT;
+            *outAccess = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            break;
+
+        case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:
+            *outStage = VK_PIPELINE_STAGE_2_COPY_BIT;
+            *outAccess = VK_ACCESS_2_TRANSFER_READ_BIT;
+            break;
+
+        case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
+            *outStage = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            *outAccess = VK_ACCESS_2_SHADER_READ_BIT;
+            break;
+
+        case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
+            *outStage = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+            *outAccess = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT;
+            break;
+
+        case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
+            *outStage = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+            *outAccess = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+            break;
+
+        case VK_IMAGE_LAYOUT_GENERAL:
+            *outStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            *outAccess = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+            break;
+
+        default:
+            *outStage = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+            *outAccess = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+            break;
+    }
+}
+
+void mg_texture_transition(
+    VkCommandBuffer cmd,
+    mg_texture* tex,
+    VkImageLayout newLayout
+) {
+    if (!tex || tex->image == VK_NULL_HANDLE || tex->currentLayout == newLayout) {
+        return;
+    }
+
+    VkPipelineStageFlags2 srcStage = 0, dstStage = 0;
+    VkAccessFlags2 srcAccess = 0, dstAccess = 0;
+    mg_layout_to_stage_access(tex->currentLayout, true, &srcStage, &srcAccess);
+    mg_layout_to_stage_access(newLayout, false, &dstStage, &dstAccess);
+
+    VkImageMemoryBarrier2 barrier = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+        .srcStageMask = srcStage,
+        .srcAccessMask = srcAccess,
+        .dstStageMask = dstStage,
+        .dstAccessMask = dstAccess,
+        .oldLayout = tex->currentLayout,
+        .newLayout = newLayout,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = tex->image,
+        .subresourceRange = {
+            .aspectMask = tex->aspectMask,
+            .baseMipLevel = 0,
+            .levelCount = 1,
+            .baseArrayLayer = 0,
+            .layerCount = 1
+        }
+    };
+
+    VkDependencyInfo dep = {
+        .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+        .imageMemoryBarrierCount = 1,
+        .pImageMemoryBarriers = &barrier
+    };
+
+    vkCmdPipelineBarrier2(cmd, &dep);
+    tex->currentLayout = newLayout;
 }
 
 bool mg_heap_init_for_textures(mg_gpu_heap* heap, VkPhysicalDevice physDev, VkDevice device, VkDeviceSize size) {
@@ -204,3 +437,4 @@ bool mg_heap_init_for_textures(mg_gpu_heap* heap, VkPhysicalDevice physDev, VkDe
 
     return true;
 }
+

@@ -3,35 +3,130 @@
 
 #include "mg_frame_ring.h"
 
-// Types de ressources supportées dans un Layout (façon Root Parameters DX12)
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define MG_MAX_DESCRIPTOR_SETS 4
+
+// Types de ressources supportées dans un Set
 typedef enum {
-    MG_SLOT_DYNAMIC_UBO, // Uniform Buffer alloué chaque frame dans mg_frame_ring
-    MG_SLOT_TEXTURE_2D   // Sampler + ImageView (ex: VRAM TV, Sprites)
+    MG_SLOT_DYNAMIC_UBO,    // Uniform Buffer alloué chaque frame dans mg_frame_ring
+    MG_SLOT_TEXTURE_2D,     // Combined Image Sampler (Texture + Sampler)
+    MG_SLOT_STORAGE_BUFFER  // SSBO (Compute shaders, tableaux d'instances, lumières...)
 } mg_slot_type;
 
-// Description déclarative d'un slot (1 ligne par binding dans le shader)
+// 1. DESCRIPTION DU MOULE (Structure d'un Set, sans ressources liées)
 typedef struct {
-    uint32_t binding;              // binding = X dans le shader GLSL
-    mg_slot_type type;             // Dynamic UBO ou Texture
-    VkShaderStageFlags stages;     // VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT
-    
-    // Si MG_SLOT_DYNAMIC_UBO :
-    VkDeviceSize uboStructSize;    // sizeof(MaStructureUBO)
-    
-    // Si MG_SLOT_TEXTURE_2D :
+    uint32_t binding;
+    mg_slot_type type;
+    VkShaderStageFlags stages;
+    uint32_t count; // 0 ou 1 par défaut (supporte les tableaux de textures si > 1)
+} mg_set_binding_desc;
+
+typedef struct {
+    VkDescriptorSetLayout handle;
+    uint32_t dynamicUboCount;
+} mg_set_layout;
+
+// 2. DESCRIPTION D'UNE INSTANCE (Ressources concrètes à injecter dans un DescriptorSet)
+typedef struct {
+    uint32_t binding;
+    mg_slot_type type;
+
+    // Pour MG_SLOT_DYNAMIC_UBO ou MG_SLOT_STORAGE_BUFFER :
+    VkBuffer buffer;        // Si NULL pour DYNAMIC_UBO, utilise automatiquement ring->buffer
+    VkDeviceSize offset;    // 0 par défaut
+    VkDeviceSize range;     // Taille de la structure (sizeof(...)) ou VK_WHOLE_SIZE
+
+    // Pour MG_SLOT_TEXTURE_2D :
+    VkImageView imageView;
+    VkSampler sampler;
+} mg_binding_write;
+
+// 3. SIGNATURE COMPLÈTE D'UN PIPELINE (Multi-sets + Push Constants)
+typedef struct {
+    VkPipelineLayout pipelineLayout;
+    uint32_t setCount;
+    mg_set_layout sets[MG_MAX_DESCRIPTOR_SETS];
+} mg_pipeline_signature;
+
+// --- API MODULAIRE (Nouvelle) ---
+
+// Crée un moule de DescriptorSet réutilisable
+bool mg_set_layout_create(
+    VkDevice device,
+    const mg_set_binding_desc* bindings,
+    uint32_t bindingCount,
+    mg_set_layout* outSetLayout
+);
+void mg_set_layout_destroy(VkDevice device, mg_set_layout* setLayout);
+
+// Instancie un VkDescriptorSet à partir d'un moule et le peuple immédiatement
+VkDescriptorSet mg_descriptor_create(
+    VkDevice device,
+    VkDescriptorPool pool,
+    mg_frame_ring* ring, // Optionnel (utilisé si buffer == NULL sur un DYNAMIC_UBO)
+    const mg_set_layout* setLayout,
+    const mg_binding_write* writes,
+    uint32_t writeCount
+);
+
+// Met à jour un VkDescriptorSet existant (ex: changer une texture à la volée)
+void mg_descriptor_update(
+    VkDevice device,
+    mg_frame_ring* ring,
+    VkDescriptorSet dstSet,
+    const mg_binding_write* writes,
+    uint32_t writeCount
+);
+
+// Assemble plusieurs mg_set_layout + Push Constants en un VkPipelineLayout
+bool mg_signature_create(
+    VkDevice device,
+    const mg_set_layout* setLayouts,
+    uint32_t setCount,
+    uint32_t pushConstantBytes,
+    VkShaderStageFlags pushStages,
+    mg_pipeline_signature* outSignature
+);
+void mg_signature_destroy(VkDevice device, mg_pipeline_signature* signature);
+
+// Helper pour binder n'importe quel set (setIndex = 0, 1, 2...) en Graphics ou Compute
+static inline void mg_descriptor_bind(
+    VkCommandBuffer cmd,
+    VkPipelineBindPoint bindPoint,
+    VkPipelineLayout pipelineLayout,
+    uint32_t setIndex,
+    VkDescriptorSet set,
+    uint32_t dynamicOffsetCount,
+    const uint32_t* dynamicOffsets
+) {
+    vkCmdBindDescriptorSets(
+        cmd, bindPoint, pipelineLayout,
+        setIndex, 1, &set,
+        dynamicOffsetCount, dynamicOffsets
+    );
+}
+
+// --- API COMPATIBILITÉ (Raccourci "Tout-en-un" pour ton code existant) ---
+
+typedef struct {
+    uint32_t binding;
+    mg_slot_type type;
+    VkShaderStageFlags stages;
+    VkDeviceSize uboStructSize;
     VkImageView imageView;
     VkSampler sampler;
 } mg_layout_slot;
 
-// Résultat généré prêt à être utilisé par tes pipelines et tes draws
 typedef struct {
     VkDescriptorSetLayout setLayout;
     VkDescriptorSet descriptorSet;
     VkPipelineLayout pipelineLayout;
-    uint32_t dynamicUboCount;      // Nombre de dynamic offsets attendus lors du bind
+    uint32_t dynamicUboCount;
 } mg_shader_layout;
 
-// Construit automatiquement SetLayout, DescriptorSet (peuplé) et PipelineLayout
 bool mg_layout_build(
     VkDevice device,
     VkDescriptorPool pool,
@@ -43,17 +138,17 @@ bool mg_layout_build(
     mg_shader_layout* outLayout
 );
 
-// Helper ultra-court pour binder le layout et ses offsets dynamiques en 1 appel
 static inline void mg_layout_bind(
     VkCommandBuffer cmd,
     const mg_shader_layout* layout,
     const uint32_t* dynamicOffsets
 ) {
-    vkCmdBindDescriptorSets(
+    mg_descriptor_bind(
         cmd,
         VK_PIPELINE_BIND_POINT_GRAPHICS,
         layout->pipelineLayout,
-        0, 1, &layout->descriptorSet,
+        0,
+        layout->descriptorSet,
         layout->dynamicUboCount,
         dynamicOffsets
     );
@@ -61,26 +156,8 @@ static inline void mg_layout_bind(
 
 void mg_layout_destroy(VkDevice device, mg_shader_layout* layout);
 
+#ifdef __cplusplus
+}
+#endif
+
 #endif // MG_LAYOUT_H
-
-/*
-
-// 1. Déclaration de l'interface du shader
-mg_layout_slot tvSlots[] = {
-    { .binding = 0, .type = MG_SLOT_DYNAMIC_UBO, .stages = VK_SHADER_STAGE_FRAGMENT_BIT, .uboStructSize = sizeof(CrtParamsUBO) },
-    { .binding = 1, .type = MG_SLOT_TEXTURE_2D,  .stages = VK_SHADER_STAGE_FRAGMENT_BIT, .imageView = VramGPU.imageView, .sampler = VramGPU.sampler }
-};
-
-mg_shader_layout tvLayout;
-mg_layout_build(v->device, v->imguiPool, &v->frameRing, tvSlots, 2, sizeof(QuadPushConstants), VK_SHADER_STAGE_VERTEX_BIT, &tvLayout);
-
-// 2. À chaque frame : cast UBO + bind en 3 lignes !
-uint32_t uboOffset = 0;
-CrtParamsUBO* crt = MG_RING_PUSH_UBO(&v->frameRing, CrtParamsUBO, &uboOffset);
-crt->scanlineIntensity = 0.35f;
-crt->curvature = 0.12f;
-
-mg_layout_bind(cmd, &tvLayout, &uboOffset);
-vkCmdDraw(cmd, 6, 1, 0, 0);
-
-*/

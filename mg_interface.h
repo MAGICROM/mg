@@ -23,6 +23,7 @@ typedef struct sn_Interface
 {	
 	bool _no_initialized; //For initialisation
 	long long c_start;	//Actual high precision time
+	double level_time;
 	double delta_time;	//temps lissé par intégration
 	double fps;			
 	
@@ -155,6 +156,7 @@ inline static long long sn_interface_tick(sn_Interface* ifc){
 	for(volatile int i = 0; i < 128; i++)ifc->fps += fpss[i];
 	ifc->fps /= 128.0;
 	ifc->delta_time = ifc->fps;
+	ifc->level_time += ifc->delta_time;
 	ifc->fps = (ifc->delta_time > 0.0) ? (1.0 / ifc->delta_time) : 0.0;
 
 	if(ifc->MouseBt[0].pressed)ifc->MouseBt[0].duration = ifc->c_start - ifc->MouseBt[0].timestamp;
@@ -201,13 +203,9 @@ void mg_mouse(RAWINPUT* raw){
 		}
 		sn_interface.mX = raw->data.mouse.lLastX;
 		sn_interface.mY = raw->data.mouse.lLastY;
-		sn_interface.radX += (float)sn_interface.mdX * 0.00152f;
-		sn_interface.radY += (float)sn_interface.mdY * 0.00152f;
-		if(sn_interface.radX > 1.f)sn_interface.radX = 1.f;
-		if(sn_interface.radX < -1.f)sn_interface.radX = -1.f;
-		if(sn_interface.radY > 1.f)sn_interface.radY = 1.f;
-		if(sn_interface.radY < -1.f)sn_interface.radY = -1.f;
-
+		sn_interface.radX = (float)sn_interface.mdX * 0.0152f;
+		sn_interface.radY = (float)sn_interface.mdY * 0.0152f;
+		
 		MOUSE_INPUT(0, RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP)
 		MOUSE_INPUT(1, RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_UP)
 		MOUSE_INPUT(2, RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_MIDDLE_BUTTON_UP)

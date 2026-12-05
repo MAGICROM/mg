@@ -147,7 +147,20 @@ void mg_gui_draw_ui(void) {
     sn_Interface* ifc = mg_get();
 
     if (ImGui::Begin("Moniteur Entrées & Horloge")) {
-        ImGui::Text("FPS : %.1f (dt: %.3f ms)", ifc->fps, ifc->delta_time * 1000.0);
+      double t = ifc->level_time;
+        int total_seconds = (int)t;
+        int minutes = total_seconds / 60;
+        int seconds = total_seconds % 60;
+        int millis  = (int)((t - total_seconds) * 1000.0);
+
+        ImGui::Text("FPS : %.1f (dt: %.3f ms) (level time: %02d:%02d.%03d)",
+            ifc->fps,
+            ifc->delta_time * 1000.0,
+            minutes,
+            seconds,
+            millis
+        );
+
         ImGui::Separator();
         ImGui::Text("Souris HID Delta : (%ld, %ld)", ifc->mdX, ifc->mdY);
         ImGui::Text("Souris Rad       : (%.2f, %.2f)", ifc->radX, ifc->radY);

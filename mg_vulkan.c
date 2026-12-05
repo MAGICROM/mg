@@ -775,7 +775,11 @@ typedef struct {
     VkPipeline pipeline;
 } mg_quad_pipeline;
 
+bool mg_init_3d_demo(mg_vulkan* v, mg_swapchain* sc);
 void mg_tv_init(mg_vulkan* v, VkFormat swapchainFormat) {
+    
+    
+    
     // 1. Initialisation des 4 tas mémoire GPU
     mg_heap_init(&v->vramBufferHeap, v->carte_graphique, v->device, 32 * 1024 * 1024, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     mg_heap_init_for_textures(&v->vramTextureHeap, v->carte_graphique, v->device, 64 * 1024 * 1024);
@@ -862,10 +866,15 @@ void mg_tv_init(mg_vulkan* v, VkFormat swapchainFormat) {
         "}\n"
     );
     }
+
+    mg_init_3d_demo(v,&Vswapchain);
 }
 
+void mg_destroy_3d_demo(mg_vulkan* v);
 void mg_tv_close(mg_vulkan* v)
 {
+    mg_destroy_3d_demo(v);
+    
     if (!v || v->device == VK_NULL_HANDLE) return;
 
     vkDeviceWaitIdle(v->device);
@@ -942,6 +951,111 @@ bool mg_cant_compile(mg_vulkan* v){
         }
         return false;
 }
+
+bool mg_init_3d_demo(mg_vulkan* v, mg_swapchain* sc) {
+    
+    mg_pga_camera_init(&v->cam3D, 0.0f, 0.5f, 2.5f);
+    
+    // 1. Créer les heaps (4 Mo pour les meshes HOST_VISIBLE, 16 Mo pour le Depth Buffer)
+    mg_heap_init(&v->meshHeap, v->carte_graphique, v->device, 4 * 1024 * 1024,
+                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    mg_heap_init_for_depth(&v->depthHeap, v->carte_graphique, v->device, 16 * 1024 * 1024);
+
+    // 2. Créer la texture Depth Buffer (pense à la recréer dans mg_recreate_swapchain si la fenêtre change de taille !)
+    mg_texture_desc depthDesc = {
+        .width = sc->swapchainExtent.width,
+        .height = sc->swapchainExtent.height,
+        .format = VK_FORMAT_D32_SFLOAT,
+        .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
+    };
+    mg_texture_create(&v->depthHeap, &depthDesc, &v->depthTex);
+
+    // 3. Générer le cube 3D
+    mg_mesh_create_cube(&v->meshHeap, &v->cubeMesh);
+
+    // 4. Créer la Signature 3D (Set 0 = Global UBO dynamique, Set 1 = Texture Albedo)
+   
+    mg_set_binding_desc set0Desc = { .binding = 0, .type = MG_SLOT_DYNAMIC_UBO, .stages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT };
+    mg_set_binding_desc set1Desc = { .binding = 0, .type = MG_SLOT_TEXTURE_2D,  .stages = VK_SHADER_STAGE_FRAGMENT_BIT };
+    mg_set_layout_create(v->device, &set0Desc, 1, &v->sets[0]);
+    mg_set_layout_create(v->device, &set1Desc, 1, &v->sets[1]);
+
+    mg_signature_create(v->device, v->sets, 2, sizeof(mg_object_push_constants),
+                        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, &v->sig3D);
+
+    // Instancier Set 0 (lié à v->frameRing)
+    mg_binding_write globalWrite = { .binding = 0, .type = MG_SLOT_DYNAMIC_UBO, .range = sizeof(mg_global_frame_ubo) };
+    v->globalSet3D = mg_descriptor_create(v->device, v->imguiPool, &v->frameRing, v->sets, &globalWrite, 1);
+
+    // 5. Compiler les shaders 3D avec shaderc et créer le Pipeline 3D Opaque en 5 lignes !
+    char srcVert[8192], srcFrag[8192], err[1024];
+    mg_load_shader_source("shaders/mesh3d.vert", srcVert, sizeof(srcVert));
+    mg_load_shader_source("shaders/mesh3d.frag", srcFrag, sizeof(srcFrag));
+
+    VkShaderModule vertMod = mg_compile_glsl_module(v->device, srcVert, shaderc_vertex_shader, err, sizeof(err));
+    VkShaderModule fragMod = mg_compile_glsl_module(v->device, srcFrag, shaderc_fragment_shader, err, sizeof(err));
+
+    VkVertexInputBindingDescription vBind;
+    VkVertexInputAttributeDescription vAttrs[3];
+    mg_vertex_3d_get_layout(&vBind, vAttrs);
+
+    mg_pipeline_desc pipeDesc = {
+        .preset = MG_PIPE_PRESET_3D_OPAQUE,
+        .cullMode = VK_CULL_MODE_NONE,
+        .signature = &v->sig3D,
+        .vertShader = vertMod,
+        .fragShader = fragMod,
+        .colorFormat = sc->swapchainFormat,
+        .depthFormat = VK_FORMAT_D32_SFLOAT,
+        .vertexBindings = &vBind,
+        .vertexBindingCount = 1,
+        .vertexAttributes = vAttrs,
+        .vertexAttributeCount = 3
+    };
+    v->pipe3D = mg_pipeline_create(v->device, &pipeDesc);
+    vkDestroyShaderModule(v->device, vertMod, NULL);
+    vkDestroyShaderModule(v->device, fragMod, NULL);
+
+    // 6. Créer le Matériau du cube (on lui passe la vue et le sampler de ta mire TV !)
+    mg_binding_write matWrite = {
+        .binding = 0, .type = MG_SLOT_TEXTURE_2D,
+        .imageView = v->tvImageView, .sampler = v->tvSampler // Adapte avec les noms exacts de ta vue/sampler TV
+    };
+    mg_material_create(v->device, v->imguiPool, "CubeMire", v->pipe3D, &v->sig3D, &matWrite, 1, &v->cubeMaterial);
+
+    return true;
+}
+
+void mg_destroy_3d_demo(mg_vulkan* v) {
+    if (!v || v->device == VK_NULL_HANDLE) return;
+
+    // 1. S'assurer que le GPU a terminé tout travail en cours
+    vkDeviceWaitIdle(v->device);
+
+    // 2. Détruire le Pipeline 3D
+    if (v->pipe3D != VK_NULL_HANDLE) {
+        vkDestroyPipeline(v->device, v->pipe3D, NULL);
+        v->pipe3D = VK_NULL_HANDLE;
+    }
+
+    // 3. Nettoyer la référence du Matériau et détruire la Signature (PipelineLayout)
+    memset(&v->cubeMaterial, 0, sizeof(v->cubeMaterial));
+    mg_signature_destroy(v->device, &v->sig3D);
+    v->globalSet3D = VK_NULL_HANDLE;
+
+    mg_set_layout_destroy(v->device, &v->sets[0]);
+    mg_set_layout_destroy(v->device, &v->sets[1]);
+
+    // 4. Détruire les ressources géométriques et textures (Buffers, Images, ImageViews)
+    mg_mesh_destroy(v->device, &v->cubeMesh);
+    mg_texture_destroy(v->device, &v->depthTex);
+
+    // 5. Libérer les Heaps VRAM (vkFreeMemory)
+    mg_heap_destroy(&v->depthHeap);
+    mg_heap_destroy(&v->meshHeap);
+}
+
+
 
 void mg_trigger_shader_compile(mg_vulkan* v,uint32_t pslot) {
     
@@ -1138,7 +1252,21 @@ void mg_vulkan_next_frame(uint32_t win_width, uint32_t win_height) {
         };
         vkCmdPipelineBarrier2(cmd, &depToRender);
 
-        vkCmdBeginRendering(cmd, &renderingInfo);
+        mg_texture_transition(cmd, &v->depthTex, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+
+VkRenderingAttachmentInfo depthAttachment = {
+    .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+    .imageView = v->depthTex.view,
+    .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+    .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+    .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+    .clearValue = { .depthStencil = { 1.0f, 0 } }
+};
+
+       
+        
+
+                vkCmdBeginRendering(cmd, &renderingInfo);
 
    
     
@@ -1167,6 +1295,147 @@ void mg_vulkan_next_frame(uint32_t win_width, uint32_t win_height) {
   
     
     
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+       
+
+                                        // Allouer le UBO global de la frame dans le Ring Buffer
+                                uint32_t globalOffset = 0;
+                                mg_global_frame_ubo* ubo = MG_RING_PUSH_UBO(&v->frameRing, mg_global_frame_ubo, &globalOffset);
+
+                                float aspect = (float)sc->swapchainExtent.width / (float)sc->swapchainExtent.height;
+                                mg_mat4_perspective_vk(ubo->proj, 1.0472f, aspect, 0.1f, 100.0f); // FOV 60°
+                                float eye[3] = { 0.0f, 0.6f, 2.4f }, center[3] = { 0.0f, 0.0f, 0.0f }, vup[3] = { 0.0f, 1.0f, 0.0f };
+                                mg_mat4_look_at(ubo->view, eye, center, vup);
+
+                                // Animation de rotation du cube
+                                static float angle = 0.0f;
+                                angle += 0.015f;
+                                float rotY[16], rotX[16];
+                                mg_mat4_rotate_y(rotY, angle);
+                                mg_mat4_rotate_x(rotX, angle * 0.6f);
+
+                                mg_object_push_constants objPC = { .color = { 1.0f, 1.0f, 1.0f, 1.0f } };
+                                mg_mat4_mul(objPC.model, rotY, rotX);
+
+                                /*sn_Interface* itf = mg_get();
+        
+                                float fwd = 0.0f, right = 0.0f, up = 0.0f;
+                                if (itf->Keys[17].pressed) fwd   += 1.0f;
+                                if (itf->Keys[31].pressed) fwd   -= 1.0f;
+                                if (itf->Keys[32].pressed) right += 1.0f;
+                                if (itf->Keys[30].pressed) right -= 1.0f;
+                                if (itf->Keys[46].pressed) up    += 1.0f;
+                                if (itf->Keys[18].pressed) up    -= 1.0f;
+
+                                mg_pga_camera_update(&v->cam3D, fwd, right, up, itf->radX , itf->radY , itf->delta_time);
+                                itf->radX = itf->radY = 0.0f;
+                                mg_pga_camera_get_view(&v->cam3D, ubo->view);*/
+
+                                sn_Interface* itf = mg_get();
+
+                                float dYaw = 0.0f, dPitch = 0.0f, panX = 0.0f, panY = 0.0f;
+                                if (itf->MouseBt[1].pressed) { // Clic droit maintenu (adapte l'index si besoin : 1 = droit, 2 = milieu)
+                                    if (itf->Keys[42].pressed) { // LShift maintenu -> Pan de la cible
+                                        panX = itf->radX * 200.0f;
+                                        panY = itf->radY * 200.0f;
+                                    } else {
+                                        dYaw   = -itf->radX;
+                                        dPitch = -itf->radY;
+                                    }
+                                }
+
+                                mg_pga_camera_orbit(&v->cam3D, dYaw, dPitch, (float)itf->wheelDelta, panX, panY);
+                                itf->radX = itf->radY = 0.0f;
+
+                                mg_pga_camera_get_view(&v->cam3D, ubo->view);
+
+                                // Rendu unifié en 3 appels !
+                                mg_render_pass_ctx pass3D;
+                                mg_render_begin_pass(&pass3D, cmd, v->sig3D.pipelineLayout, v->globalSet3D, globalOffset);
+                                mg_render_bind_material(&pass3D, &v->cubeMaterial, &objPC);
+                                mg_mesh_draw(cmd, &v->cubeMesh);
+
         // --> Dessin des fenêtres ImGui !
         mg_gui_render(cmd);
     

@@ -17,7 +17,9 @@
 #include "mg_gpu_heap.h"
 #include "mg_layout.h"
 #include "mg_pipeline.h"
-
+#include "mg_material.h"
+#include "mg_mesh.h"
+#include "mg_pga.h"
 
 
 #if !defined(__cplusplus) && (!defined(__STDC_VERSION__) || __STDC_VERSION__ < 202311L)
@@ -71,12 +73,28 @@ typedef struct {
     VkImageView tvImageView;
     VkSampler tvSampler;
    
-    
     mg_gpu_heap vramBufferHeap;
     mg_gpu_heap vramTextureHeap;
     mg_gpu_heap uploadHeap;
     mg_frame_ring frameRing;
     mg_shader_layout tvLayout;
+
+    //3d Cube
+
+    // Champs à garder en mémoire :
+    // Champs à garder en mémoire :
+    mg_gpu_heap depthHeap;
+    mg_gpu_heap meshHeap;
+    mg_texture depthTex;
+    mg_mesh cubeMesh;
+    mg_pipeline_signature sig3D;
+    VkPipeline pipe3D;
+    VkDescriptorSet globalSet3D;
+    mg_material cubeMaterial;
+
+    mg_pga_camera cam3D;
+    
+    mg_set_layout sets[2];
 
 } mg_vulkan;
 
