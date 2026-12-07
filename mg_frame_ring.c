@@ -2,6 +2,7 @@
 #include <string.h>
 #include <stdio.h>
 
+//Dans un seul heap 1 2 3 images de mémoire 
 bool mg_ring_init(mg_frame_ring* ring, VkPhysicalDevice physDev, mg_gpu_heap* uploadHeap, VkDeviceSize totalSize) {
     memset(ring, 0, sizeof(mg_frame_ring));
 

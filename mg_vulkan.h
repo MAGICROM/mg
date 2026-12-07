@@ -53,48 +53,64 @@ typedef struct {
 
     uint32_t            graphicsQueueFamily; // Sauvegarde familyIndex lors de mg_init_device_and_pool
     VkDescriptorPool    imguiPool;   // Pool dédié à ImGui
+    VkDescriptorPool    descriptorPool; //Pool du moteur
     mg_gpu_heap         swapchainDepthHeap;  
     mg_gpu_heap         vramHeap;
     mg_gpu_heap         stagingLoadHeap;
 
-    mg_frame_data frames[MAX_FRAMES_IN_FLIGHT];
-    uint32_t currentFrame;
+    mg_frame_data       frames[MAX_FRAMES_IN_FLIGHT];
+    uint32_t            currentFrame;
     
-    VkPipeline pipelines[1]; //[]
-    VkPipeline dead_pipeline;
+    VkPipeline          pipelines[16]; //[]
+    VkPipeline          dead_pipeline;
+    char err[1024];
     
     //TV Test
     
-    char liveFragSource[32768];// (le texte édité dans ImGui)
-    char liveShaderError[2048];// (le log d'erreur shaderc affiché sous l'éditeur)
-    bool pendingShaderReload;
+    char                liveFragSource[32768];// (le texte édité dans ImGui)
+    char                liveShaderError[2048];// (le log d'erreur shaderc affiché sous l'éditeur)
+    bool                pendingShaderReload;
     
-    VkImage tvImage;
-    VkImageView tvImageView;
-    VkSampler tvSampler;
+    VkImage             tvImage;
+    VkImageView         tvImageView;
+    VkSampler           tvSampler;
    
-    mg_gpu_heap vramBufferHeap;
-    mg_gpu_heap vramTextureHeap;
-    mg_gpu_heap uploadHeap;
-    mg_frame_ring frameRing;
-    mg_shader_layout tvLayout;
+    mg_gpu_heap         vramBufferHeap;
+    mg_gpu_heap         vramTextureHeap;
+    mg_gpu_heap         uploadHeap;
+    mg_frame_ring       frameRing;
+    mg_shader_layout    tvLayout;
 
     //3d Cube
 
+    mg_texture defaultWhiteTex;
+    mg_texture defaultNormalTex;
+    mg_texture defaultOrmTex;
+    mg_texture* sponzaTextures;
+    uint32_t sponzaTexturesCount;
+    mg_material* sponzaMaterials;
+    uint32_t sponzaMaterialCount;
+    mg_gpu_heap         sponzaTextureHeap; 
+  
+        // Champs à garder en mémoire :
     // Champs à garder en mémoire :
-    // Champs à garder en mémoire :
-    mg_gpu_heap depthHeap;
-    mg_gpu_heap meshHeap;
-    mg_texture depthTex;
-    mg_mesh cubeMesh;
-    mg_pipeline_signature sig3D;
-    VkPipeline pipe3D;
-    VkDescriptorSet globalSet3D;
-    mg_material cubeMaterial;
+    mg_gpu_heap             depthHeap;
+    mg_gpu_heap             meshHeap;
+    mg_texture              depthTex;
+    mg_mesh                 cubeMesh;
+    mg_pipeline_signature   sig3D;
+    VkPipeline              pipe3D;
+    VkDescriptorSet         globalSet3D;
+    mg_material             cubeMaterial;
 
-    mg_pga_camera cam3D;
+    mg_pga_camera           cam3D;
     
-    mg_set_layout sets[2];
+    mg_set_layout           sets[2];
+
+    mg_loaded_scene sponza;
+    
+    mg_scene_part*  sponzaParts;
+    uint32_t        sponzaCount;
 
 } mg_vulkan;
 
@@ -110,10 +126,9 @@ typedef struct {
     VkFormat            depthFormat;
     VkImage             depthImage;
     VkImageView         depthImageView;
+    VkDeviceMemory      depthImageMemory;
 
     VkSemaphore*        renderFinishedSems;
-
-    
 } mg_swapchain;
 
 typedef struct {
@@ -126,6 +141,9 @@ typedef struct {
     VkImage dstImage;
     uint32_t width, height;
 } ImageCopyCtx;
+
+mg_vulkan* mg_get_vulkan(void);
+mg_swapchain* mg_get_swapchain(void);
 
 void mg_vulkan_open(void);
 void mg_vulkan_close(void);
@@ -154,4 +172,6 @@ bool mg_vram_create_texture(mg_vulkan* v, const void* rgbaPixels, uint32_t width
 
 void mg_frames_init(mg_vulkan* v);
 void mg_frames_destroy(mg_vulkan* v);
+
+
 

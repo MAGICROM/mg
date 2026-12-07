@@ -4525,9 +4525,43 @@ void mg_ex_main(void)
 }
 
 
+// Petite fonction utilitaire pour comparer sans tenir compte de la casse
+int egal_insensible(const char *s1, const char *s2) {
+    while (*s1 && *s2) {
+        if (tolower((unsigned char)*s1) != tolower((unsigned char)*s2)) {
+            return 0;
+        }
+        s1++;
+        s2++;
+    }
+    return *s1 == *s2;
+}
 
-int main(void) {
-    mg_test_vulkan();
-    
-   return 0;
+int decode(int argc, char *arv[]) {
+    // 1. Sécurité : vérifier qu'un argument a bien été fourni
+    if (argc < 2) {
+        printf("Aucun argument fourni. Tapes 'help' pour l'aide.\n");
+        return 1;
+    }
+
+    // 2. Comparaison insensible à la casse (évite aussi un test inutile avec else if)
+    if (egal_insensible(arv[1], "test")) {
+        mg_test_vulkan();
+    } else if (egal_insensible(arv[1], "help")) {
+        printf("Tapes test pour lancer\n");
+    } else {
+        printf("Commande inconnue : %s\n", arv[1]);
+        return 1;
+    }
+
+    return 0;
+}
+
+int main(int argc, char *arv[]) {
+    if(argc < 2) {
+        mg_test_vulkan();
+        return 0;
+        }
+        
+    return decode(argc, arv);
 }

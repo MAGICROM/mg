@@ -2,11 +2,23 @@
 #include "mg_gui.h"
 #include "mg_interface.h"
 #include "mg_frame_ring.h"
-
 #include "mg_ram.h"
 
-mg_vulkan V = {0};
-mg_swapchain Vswapchain;
+// ============================================================================
+// 0. CLASSES STATIQUES 
+// ============================================================================
+
+//Un pour pointer sur vulkan, ma carte graphique et le driver
+mg_vulkan Vvulkan_Static = {0};
+mg_vulkan* mg_get_vulkan(void) {
+    return &Vvulkan_Static;
+}
+
+//Un pour pointer sur la swapchain qui contient les frames
+mg_swapchain Vswapchain_Static;
+mg_swapchain* mg_get_swapchain(void) {
+    return &Vswapchain_Static;
+}
 
 // ============================================================================
 // 1. OUVERTURE DE L'INSTANCE (MULTIPLATEFORME)
@@ -14,6 +26,30 @@ mg_swapchain Vswapchain;
 
 static void mg_init_imgui_vulkan(mg_vulkan* v, mg_swapchain* sc)
 {
+    VkDescriptorPoolSize poolSizes[] = {
+    {
+        .type            = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+        .descriptorCount = 16 // Pour globalSet3D et d'éventuels autres UBOs dynamiques
+    },
+    {
+        .type            = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        .descriptorCount = 512 // Largement assez pour Sponza (~30 matériaux × 3 textures = 90)
+    }
+    };
+
+    VkDescriptorPoolCreateInfo poolInfo = {
+        .sType         = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+        .flags         = 0, // Mets VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT uniquement si tu libères des sets individuellement
+        .maxSets       = 256,
+        .poolSizeCount = 2,
+        .pPoolSizes    = poolSizes
+    };
+
+    if (vkCreateDescriptorPool(v->device, &poolInfo, NULL, &v->descriptorPool) != VK_SUCCESS) {
+        fprintf(stderr, "Echec creation DescriptorPool PRINCIPAL\n");
+        exit(1);
+    }
+
     // 1. Création d'un DescriptorPool large pour ImGui
     VkDescriptorPoolSize pool_sizes[] = {
         { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 100 }
@@ -46,10 +82,10 @@ static void mg_init_imgui_vulkan(mg_vulkan* v, mg_swapchain* sc)
 
     mg_gui_init_vulkan(&gui_info);
 }
-
+//-----------------------------------------------------------------------------
 void mg_vulkan_open(void)
 {
-    mg_vulkan* v = &V;
+    mg_vulkan* v = &Vvulkan_Static;
     memset(v, 0, sizeof(mg_vulkan));
 
     VkApplicationInfo appInfo = {
@@ -82,10 +118,10 @@ void mg_vulkan_open(void)
         exit(1);
     }
 }
-
+//-----------------------------------------------------------------------------
 void mg_vulkan_close(void)
 {
-    mg_vulkan* v = &V;
+    mg_vulkan* v = &Vvulkan_Static;
 
     if (v->device != VK_NULL_HANDLE) {
         // 1. TOUJOURS attendre le GPU en tout premier !
@@ -93,10 +129,14 @@ void mg_vulkan_close(void)
 
         // 2. Détruire les ressources liées aux frames, la swapchain et tes objets TV
         mg_frames_destroy(v);
-        mg_swapchain_destroy(&Vswapchain);
+        mg_swapchain_destroy(&Vswapchain_Static);
         // Appelle mg_tv_close(v) ici si ce n'est pas déjà fait juste avant mg_close_vulkan()
 
         // 3. Détruire ImGui et son DescriptorPool
+        if (v->descriptorPool != VK_NULL_HANDLE) {
+            vkDestroyDescriptorPool(v->device, v->descriptorPool, NULL);
+            v->descriptorPool = VK_NULL_HANDLE;
+        }
         if (v->imguiPool != VK_NULL_HANDLE) {
             mg_gui_shutdown_vulkan();
             vkDestroyDescriptorPool(v->device, v->imguiPool, NULL);
@@ -121,17 +161,6 @@ void mg_vulkan_close(void)
 
     memset(v, 0, sizeof(mg_vulkan));
 }
-
-
-
-
-
-
-
-
-
-
-
 // ============================================================================
 // 2. INITIALISATION GPU + DEVICE + COMMAND POOL (INTERNE)
 // ============================================================================
@@ -230,13 +259,6 @@ static void mg_vulkan_device_and_pool(mg_vulkan* v)
 
     v->graphicsQueueFamily = familyIndex;
 }
-
-
-
-
-
-
-
 // ============================================================================
 // 3. ATTACHEMENT DE LA SURFACE PAR OS
 // ============================================================================
@@ -244,7 +266,7 @@ static void mg_vulkan_device_and_pool(mg_vulkan* v)
 #ifdef _WIN32
 void mg_vulkan_attach_win32(HWND hwnd)
 {
-    mg_vulkan* v = &V;
+    mg_vulkan* v = mg_get_vulkan();
     VkWin32SurfaceCreateInfoKHR createInfo = {
         .sType = VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR,
         .hwnd = hwnd,
@@ -257,22 +279,24 @@ void mg_vulkan_attach_win32(HWND hwnd)
     mg_vulkan_device_and_pool(v);
 }
 #endif
-
-
-
 // ============================================================================
 // 4. SWAPCHAIN & FRAME
 // ============================================================================
 
 static void mg_swapchain_recreate(mg_vulkan* v, mg_swapchain* sc, uint32_t width, uint32_t height)
 {
-    // Si la fenêtre est minimisée (taille 0x0), on met le rendu en pause
     if (width == 0 || height == 0) return;
 
     vkDeviceWaitIdle(v->device);
-    mg_swapchain_destroy(sc);
+
+    // On détruit l'ancien depth buffer avant de recréer
+    mg_destroy_depth_buffer(v, sc);
+
+    // mg_swapchain_create s'occupe de recycler oldSwapchain ET de recréer le nouveau depth buffer !
     mg_swapchain_create(v, sc, width, height);
 }
+
+//-----------------------------------------------------------------------------
 
 void mg_swapchain_create(mg_vulkan* v, mg_swapchain* sc, uint32_t width, uint32_t height)
 {
@@ -347,11 +371,13 @@ void mg_swapchain_create(mg_vulkan* v, mg_swapchain* sc, uint32_t width, uint32_
         vkCreateImageView(v->device, &viewInfo, nullptr, &sc->swapchainImageViews[i]);
         vkCreateSemaphore(v->device, &semInfo, nullptr, &sc->renderFinishedSems[i]);
     }
+
+    mg_create_depth_buffer(v, sc);
 }
-
-
+//-----------------------------------------------------------------------------
 void mg_swapchain_destroy(mg_swapchain* sc)
 {
+    mg_destroy_depth_buffer(&Vvulkan_Static, sc);
     if (sc->swapchain != VK_NULL_HANDLE) {
         for (uint32_t i = 0; i < sc->imageCount; i++) {
             vkDestroyImageView(sc->device, sc->swapchainImageViews[i], nullptr);
@@ -365,7 +391,7 @@ void mg_swapchain_destroy(mg_swapchain* sc)
         sc->swapchain = VK_NULL_HANDLE;
     }
 }
-
+//-----------------------------------------------------------------------------
 void mg_frames_init(mg_vulkan* v) {
     // 1. Allocation des 2 CommandBuffers d'un seul coup
     VkCommandBuffer cmds[MAX_FRAMES_IN_FLIGHT];
@@ -394,7 +420,7 @@ void mg_frames_init(mg_vulkan* v) {
     }
     v->currentFrame = 0;
 }
-
+//-----------------------------------------------------------------------------
 void mg_frames_destroy(mg_vulkan* v) {
     for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
         if (v->frames[i].inFlightFence)     vkDestroyFence(v->device, v->frames[i].inFlightFence, NULL);
@@ -404,22 +430,26 @@ void mg_frames_destroy(mg_vulkan* v) {
     // Note : Les CommandBuffers sont automatiquement libérés lors de vkDestroyCommandPool
 }
 
-
-
-
-
-
-
-
-
 // ============================================================================
 // 5. DEPTH BUFFER
 // ============================================================================
 
-void mg_create_depth_buffer(mg_vulkan* v, mg_swapchain* sc) {
-    sc->depthFormat = VK_FORMAT_D32_SFLOAT; // Format float 32 bits standard supporté partout
+static uint32_t mg_find_memory_type(VkPhysicalDevice physDevice, uint32_t typeFilter, VkMemoryPropertyFlags properties) {
+    VkPhysicalDeviceMemoryProperties memProperties;
+    vkGetPhysicalDeviceMemoryProperties(physDevice, &memProperties);
 
-    // 1. Création de la VkImage de profondeur
+    for (uint32_t i = 0; i < memProperties.memoryTypeCount; i++) {
+        if ((typeFilter & (1 << i)) && (memProperties.memoryTypes[i].propertyFlags & properties) == properties) {
+            return i;
+        }
+    }
+    return 0; // Ou assert(0 && "Type de mémoire introuvable")
+}
+
+void mg_create_depth_buffer(mg_vulkan* v, mg_swapchain* sc) {
+    sc->depthFormat = VK_FORMAT_D32_SFLOAT;
+
+    // 1. Création de la VkImage
     VkImageCreateInfo imgInfo = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
         .imageType = VK_IMAGE_TYPE_2D,
@@ -434,17 +464,33 @@ void mg_create_depth_buffer(mg_vulkan* v, mg_swapchain* sc) {
     };
     vkCreateImage(v->device, &imgInfo, NULL, &sc->depthImage);
 
-    // 2. Liaison mémoire dans ton tas VRAM dédié au redimensionnement (ou allocation dédiée)
-    mg_heap_bind_image(&v->swapchainDepthHeap, sc->depthImage, NULL);
+    // 2. Demander au GPU la taille exacte et l'alignement nécessaires pour cette résolution
+    VkMemoryRequirements memRequirements;
+    vkGetImageMemoryRequirements(v->device, sc->depthImage, &memRequirements);
 
-    // 3. Création de la VkImageView (Aspect = DEPTH_BIT)
+    // 3. Allouer la mémoire exacte en VRAM (DEVICE_LOCAL)
+    VkMemoryAllocateInfo allocInfo = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = memRequirements.size,
+        .memoryTypeIndex = mg_find_memory_type(
+            v->carte_graphique,
+            memRequirements.memoryTypeBits,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+        )
+    };
+    vkAllocateMemory(v->device, &allocInfo, NULL, &sc->depthImageMemory);
+
+    // 4. Lier l'image et la mémoire
+    vkBindImageMemory(v->device, sc->depthImage, sc->depthImageMemory, 0);
+
+    // 5. Création de la VkImageView
     VkImageViewCreateInfo viewInfo = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
         .image = sc->depthImage,
         .viewType = VK_IMAGE_VIEW_TYPE_2D,
         .format = sc->depthFormat,
         .subresourceRange = {
-            .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT, // <-- Important : DEPTH_BIT et non COLOR_BIT
+            .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT,
             .baseMipLevel = 0,
             .levelCount = 1,
             .baseArrayLayer = 0,
@@ -455,23 +501,19 @@ void mg_create_depth_buffer(mg_vulkan* v, mg_swapchain* sc) {
 }
 
 void mg_destroy_depth_buffer(mg_vulkan* v, mg_swapchain* sc) {
-    if (sc->depthImageView) vkDestroyImageView(v->device, sc->depthImageView, NULL);
-    if (sc->depthImage) vkDestroyImage(v->device, sc->depthImage, NULL);
-    mg_heap_reset(&v->swapchainDepthHeap); // Remet l'offset du tas à 0 pour la prochaine taille !
-    sc->depthImageView = VK_NULL_HANDLE;
-    sc->depthImage = VK_NULL_HANDLE;
+    if (sc->depthImageView) {
+        vkDestroyImageView(v->device, sc->depthImageView, NULL);
+        sc->depthImageView = VK_NULL_HANDLE;
+    }
+    if (sc->depthImage) {
+        vkDestroyImage(v->device, sc->depthImage, NULL);
+        sc->depthImage = VK_NULL_HANDLE;
+    }
+    if (sc->depthImageMemory) {
+        vkFreeMemory(v->device, sc->depthImageMemory, NULL);
+        sc->depthImageMemory = VK_NULL_HANDLE;
+    }
 }
-
-
-
-
-
-
-
-
-
-
-
 
 // ============================================================================
 // HELPERS
@@ -512,7 +554,7 @@ static void mg_immediate_submit(mg_vulkan* v, void (*record_fn)(VkCommandBuffer 
 
     vkFreeCommandBuffers(v->device, v->commandPool, 1, &cmd);
 }
-
+//-----------------------------------------------------------------------------
 static void helper_record_buffer_copy(VkCommandBuffer cmd, void* userData) {
     BufferCopyCtx* ctx = (BufferCopyCtx*)userData;
     VkBufferCopy region = { .srcOffset = 0, .dstOffset = 0, .size = ctx->size };
@@ -548,7 +590,7 @@ bool mg_vram_create_buffer(mg_vulkan* v, const void* data, VkDeviceSize size,
     mg_heap_reset(&v->stagingLoadHeap);
     return true;
 }
-
+//-----------------------------------------------------------------------------
 static void helper_record_image_copy(VkCommandBuffer cmd, void* userData) {
     ImageCopyCtx* ctx = (ImageCopyCtx*)userData;
 
@@ -588,7 +630,7 @@ static void helper_record_image_copy(VkCommandBuffer cmd, void* userData) {
     VkDependencyInfo dep2 = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &toShader };
     vkCmdPipelineBarrier2(cmd, &dep2);
 }
-
+//-----------------------------------------------------------------------------
 bool mg_vram_create_texture(mg_vulkan* v, const void* rgbaPixels, uint32_t width, uint32_t height,
                             VkImage* outImage, VkImageView* outView) {
     VkDeviceSize size = (VkDeviceSize)width * height * 4;
@@ -632,7 +674,7 @@ bool mg_vram_create_texture(mg_vulkan* v, const void* rgbaPixels, uint32_t width
     };
     return vkCreateImageView(v->device, &viewInfo, NULL, outView) == VK_SUCCESS;
 }
-
+//-----------------------------------------------------------------------------
 // Helper pour charger un fichier .spv
 static VkShaderModule load_shader_module(VkDevice device, const char* path) {
     FILE* f = fopen(path, "rb");
@@ -654,7 +696,7 @@ static VkShaderModule load_shader_module(VkDevice device, const char* path) {
     free(code);
     return mod;
 }
-
+//-----------------------------------------------------------------------------
 bool mg_load_shader_source(const char* filepath, char* outBuffer, size_t bufferSize) {
     if (!filepath || !outBuffer || bufferSize == 0) {
         return false;
@@ -689,7 +731,7 @@ bool mg_load_shader_source(const char* filepath, char* outBuffer, size_t bufferS
     fclose(file);
     return true;
 }
-
+//-----------------------------------------------------------------------------
 #include <shaderc/shaderc.h>
 
 static VkShaderModule compile_glsl_live(VkDevice device, const char* source, shaderc_shader_kind kind, const char* name) {
@@ -743,30 +785,37 @@ static VkShaderModule compile_glsl_live(VkDevice device, const char* source, sha
 // DEMO
 // ============================================================================
 
-
 void mg_tv_init(mg_vulkan* v, VkFormat swapchainFormat);
 void mg_tv_close(mg_vulkan* v);
 
 void mg_vulkan_startup(uint32_t w,uint32_t h)
 {
-    mg_vulkan* v = &V;
-    mg_swapchain_create(v,&Vswapchain,w,h);
-    mg_init_imgui_vulkan(v, &Vswapchain);
+    mg_vulkan* v = &Vvulkan_Static;
+    mg_swapchain_create(v,&Vswapchain_Static,w,h);
+    mg_init_imgui_vulkan(v, &Vswapchain_Static);
     mg_frames_init(v);
-    mg_tv_init(v, Vswapchain.swapchainFormat);
+    mg_tv_init(v, Vswapchain_Static.swapchainFormat);
 }
 
 void mg_vulkan_ending(void)
 {
-    mg_vulkan* v = &V;
+    mg_vulkan* v = &Vvulkan_Static;
     mg_tv_close(v);
 }
 
 sn_Interface *pinterface;
+
 typedef struct {
     float pos[2];   // wfX, wfY
     float scale[2]; // aspectH, aspectV
 } QuadPushConstants;
+
+typedef struct {
+    float model[16];    // offset 0  (64 octets) -> mat4 model
+    float color[4];     // offset 64 (16 octets) -> vec4 color
+    float params[8];    // offset 80 (32 octets) -> float params[8]
+    float extra[4];     // offset 112 (16 octets) -> vec4 extra
+} ObjectPushConstants;  // Total : 128 octets exacts
 
 typedef struct {
     VkDescriptorSetLayout descSetLayout;
@@ -846,7 +895,9 @@ void mg_tv_init(mg_vulkan* v, VkFormat swapchainFormat) {
         .layout = &v->tvLayout,
         .vertShader = vertMod,
         .fragShader = fragMod,
+        .cullMode = VK_CULL_MODE_NONE,
         .colorFormat = swapchainFormat,
+        .depthFormat = VK_FORMAT_D32_SFLOAT,
         .enableBlend = true
     };
     v->pipelines[0] = mg_pipeline_create(v->device, &pipeDesc);
@@ -867,7 +918,7 @@ void mg_tv_init(mg_vulkan* v, VkFormat swapchainFormat) {
     );
     }
 
-    mg_init_3d_demo(v,&Vswapchain);
+    mg_init_3d_demo(v,&Vswapchain_Static);
 }
 
 void mg_destroy_3d_demo(mg_vulkan* v);
@@ -952,26 +1003,96 @@ bool mg_cant_compile(mg_vulkan* v){
         return false;
 }
 
-bool mg_init_3d_demo(mg_vulkan* v, mg_swapchain* sc) {
+VkShaderModule mg_shader_load(const char *path,shaderc_shader_kind kind) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+
+    fseek(f, 0, SEEK_END);
+    long size = ftell(f);
+    fseek(f, 0, SEEK_SET);
+
+    if (size < 0) {
+        fclose(f);
+        return NULL;
+    }
+
+    char *buf = malloc((size_t)size + 1);
+    if (!buf) {
+        fclose(f);
+        return NULL;
+    }
+
+    size_t read = fread(buf, 1, (size_t)size, f);
+    buf[read] = '\0';
+    fclose(f);
+
+    
+    VkShaderModule shad = mg_compile_glsl_module(Vvulkan_Static.device,buf,kind,Vvulkan_Static.err,sizeof(Vvulkan_Static.err));
+    free(buf);
+    return shad;
+}
+
+
+/*bool mg_init_3d_demo(mg_vulkan* v, mg_swapchain* sc) {
+    
+    
     
     mg_pga_camera_init(&v->cam3D, 0.0f, 0.5f, 2.5f);
     
     // 1. Créer les heaps (4 Mo pour les meshes HOST_VISIBLE, 16 Mo pour le Depth Buffer)
-    mg_heap_init(&v->meshHeap, v->carte_graphique, v->device, 4 * 1024 * 1024,
+    mg_heap_init(&v->meshHeap, v->carte_graphique, v->device, 64 * 1024 * 1024,
                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    mg_heap_init_for_depth(&v->depthHeap, v->carte_graphique, v->device, 16 * 1024 * 1024);
+    
+    //mg_mesh_load_scene(&v->meshHeap, "models/sponza.gltf", &v->sponzaParts, &v->sponzaCount);
+    mg_scene_load(&v->meshHeap, "models/sponza.gltf", &v->sponza);
 
-    // 2. Créer la texture Depth Buffer (pense à la recréer dans mg_recreate_swapchain si la fenêtre change de taille !)
-    mg_texture_desc depthDesc = {
-        .width = sc->swapchainExtent.width,
-        .height = sc->swapchainExtent.height,
-        .format = VK_FORMAT_D32_SFLOAT,
-        .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
-    };
-    mg_texture_create(&v->depthHeap, &depthDesc, &v->depthTex);
+
+    // 1. Allouer vramTextureHeap avec la taille calculée + marge pour les 3 textures 1x1
+    VkDeviceSize totalHeapSize = v->sponza.totalTextureBytes + (1024 * 1024);
+    mg_heap_init_for_textures(&v->vramTextureHeap, v->carte_graphique, v->device, totalHeapSize);
+
+    // 2. Créer tes 3 textures 1x1 par défaut (white, normal, orm)
+    uint8_t whiteRGBA[4]  = { 255, 255, 255, 255 };
+    uint8_t normalRGBA[4] = { 128, 128, 255, 255 };
+    uint8_t ormRGBA[4]    = { 255, 255, 0,   255 };
+    mg_texture_create_1x1(&v->vramTextureHeap, &v->uploadHeap, v->graphicsQueue, v->commandPool, whiteRGBA,  VK_FORMAT_R8G8B8A8_SRGB,  &v->defaultWhiteTex);
+    mg_texture_create_1x1(&v->vramTextureHeap, &v->uploadHeap, v->graphicsQueue, v->commandPool, normalRGBA, VK_FORMAT_R8G8B8A8_UNORM, &v->defaultNormalTex);
+    mg_texture_create_1x1(&v->vramTextureHeap, &v->uploadHeap, v->graphicsQueue, v->commandPool, ormRGBA,    VK_FORMAT_R8G8B8A8_UNORM, &v->defaultOrmTex);
+
+    // 3. Uploader toutes les textures KTX de Sponza en batch
+    mg_scene_upload_textures(&v->vramTextureHeap, &v->uploadHeap, v->graphicsQueue, v->commandPool, &v->sponza, &v->sponzaTextures);
+
+    // 4. Créer le tableau des mg_material (Set 1) pour Sponza
+    // (Assure-toi que v->imguiPool ou un descriptorPool dédié a assez de slots COMBINED_IMAGE_SAMPLER !)
+    v->sponzaMaterialCount = v->sponza.materialCount;
+    v->sponzaMaterials = calloc(v->sponzaMaterialCount, sizeof(mg_material));
+
+    for (uint32_t m = 0; m < v->sponzaMaterialCount; m++) {
+        const mg_cpu_material* cpuMat = &v->sponza.materials[m];
+
+        // Choisir la texture ou le fallback 1x1
+        const mg_texture* baseTex = (cpuMat->baseColorTexIndex >= 0 && v->sponzaTextures[cpuMat->baseColorTexIndex].view)
+            ? &v->sponzaTextures[cpuMat->baseColorTexIndex] : &v->defaultWhiteTex;
+        const mg_texture* normTex = (cpuMat->normalTexIndex >= 0 && v->sponzaTextures[cpuMat->normalTexIndex].view)
+            ? &v->sponzaTextures[cpuMat->normalTexIndex] : &v->defaultNormalTex;
+        const mg_texture* ormTex  = (cpuMat->ormTexIndex >= 0 && v->sponzaTextures[cpuMat->ormTexIndex].view)
+            ? &v->sponzaTextures[cpuMat->ormTexIndex] : &v->defaultOrmTex;
+
+        // Écrire les 3 bindings du Set 1 (avec ton helper existant mg_material_create !)
+        mg_binding_write matWrites[3] = {
+            { .binding = 0, .type = MG_SLOT_TEXTURE_2D, .imageView = baseTex->view, .sampler = baseTex->sampler },
+            { .binding = 1, .type = MG_SLOT_TEXTURE_2D, .imageView = normTex->view, .sampler = normTex->sampler },
+            { .binding = 2, .type = MG_SLOT_TEXTURE_2D, .imageView = ormTex->view,  .sampler = ormTex->sampler }
+        };
+
+        mg_material_create(v->device, v->imguiPool, cpuMat->name, v->pipe3D, &v->sig3D, matWrites, 3, &v->sponzaMaterials[m]);
+    }
+
+        // 5. Libérer la RAM CPU des KTX et matériaux temporaires
+        mg_scene_free_cpu_data(&v->sponza);
 
     // 3. Générer le cube 3D
-    mg_mesh_create_cube(&v->meshHeap, &v->cubeMesh);
+    mg_mesh_load_gltf(&v->meshHeap, "models/Suzanne.glb", &v->cubeMesh);
 
     // 4. Créer la Signature 3D (Set 0 = Global UBO dynamique, Set 1 = Texture Albedo)
    
@@ -1001,7 +1122,8 @@ bool mg_init_3d_demo(mg_vulkan* v, mg_swapchain* sc) {
 
     mg_pipeline_desc pipeDesc = {
         .preset = MG_PIPE_PRESET_3D_OPAQUE,
-        .cullMode = VK_CULL_MODE_NONE,
+        .cullMode = VK_CULL_MODE_BACK_BIT,
+        .frontFace = VK_FRONT_FACE_CLOCKWISE,
         .signature = &v->sig3D,
         .vertShader = vertMod,
         .fragShader = fragMod,
@@ -1023,20 +1145,272 @@ bool mg_init_3d_demo(mg_vulkan* v, mg_swapchain* sc) {
     };
     mg_material_create(v->device, v->imguiPool, "CubeMire", v->pipe3D, &v->sig3D, &matWrite, 1, &v->cubeMaterial);
 
+    VkShaderModule gridVertMod = mg_shader_load("shaders/grid.vert", shaderc_vertex_shader);
+    VkShaderModule gridFragMod = mg_shader_load("shaders/grid.frag", shaderc_fragment_shader);
+    
+    // 2. Décrire le pipeline de la grille avec la MÊME signature (&v->sig3D)
+    mg_pipeline_desc gridDesc = {
+        .preset = MG_PIPE_PRESET_3D_ALPHA, // (ou MG_PIPE_PRESET_3D_OPAQUE si transparent n'existe pas)
+        .cullMode = VK_CULL_MODE_NONE,
+        .signature = &v->sig3D,
+        .vertShader = gridVertMod,
+        .fragShader = gridFragMod,
+        .colorFormat = sc->swapchainFormat,
+        .depthFormat = VK_FORMAT_D32_SFLOAT,
+        .vertexBindings = NULL,
+        .vertexBindingCount = 0,
+        .vertexAttributes = NULL,
+        .vertexAttributeCount = 0
+    };
+
+    v->pipelines[1] = mg_pipeline_create(v->device, &gridDesc);
+    
+    
+    vkDestroyShaderModule(v->device, gridVertMod, NULL);
+    vkDestroyShaderModule(v->device, gridFragMod, NULL);
+
+    return true;
+}*/
+
+bool mg_init_3d_demo(mg_vulkan* v, mg_swapchain* sc) {
+    mg_pga_camera_init(&v->cam3D, 0.0f, 0.5f, 2.5f);
+
+    // =========================================================================
+    // 1. SIGNATURE & LAYOUTS (En tout premier !)
+    // =========================================================================
+    mg_set_binding_desc set0Desc = { 
+        .binding = 0, 
+        .type = MG_SLOT_DYNAMIC_UBO, 
+        .stages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT 
+    };
+    
+    // Set 1 unifié à 3 textures PBR (BaseColor, Normal, ORM)
+    mg_set_binding_desc set1Descs[3] = {
+        { .binding = 0, .type = MG_SLOT_TEXTURE_2D, .stages = VK_SHADER_STAGE_FRAGMENT_BIT },
+        { .binding = 1, .type = MG_SLOT_TEXTURE_2D, .stages = VK_SHADER_STAGE_FRAGMENT_BIT },
+        { .binding = 2, .type = MG_SLOT_TEXTURE_2D, .stages = VK_SHADER_STAGE_FRAGMENT_BIT }
+    };
+
+    mg_set_layout_create(v->device, &set0Desc, 1, &v->sets[0]);
+    mg_set_layout_create(v->device, set1Descs, 3, &v->sets[1]);
+
+    mg_signature_create(v->device, v->sets, 2, sizeof(mg_object_push_constants),
+                        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, &v->sig3D);
+
+    // Instancier Set 0 (Global UBO dynamique lié à v->frameRing)
+    mg_binding_write globalWrite = { .binding = 0, .type = MG_SLOT_DYNAMIC_UBO, .range = sizeof(mg_global_frame_ubo) };
+    v->globalSet3D = mg_descriptor_create(v->device, v->descriptorPool, &v->frameRing, v->sets, &globalWrite, 1);
+
+    // =========================================================================
+    // 2. PIPELINES (3D Opaque & Grille)
+    // =========================================================================
+    char srcVert[8192], srcFrag[8192], err[1024];
+    mg_load_shader_source("shaders/sponza.vert", srcVert, sizeof(srcVert));
+    mg_load_shader_source("shaders/sponza.frag", srcFrag, sizeof(srcFrag));
+
+    VkShaderModule vertMod = mg_compile_glsl_module(v->device, srcVert, shaderc_vertex_shader, err, sizeof(err));
+    VkShaderModule fragMod = mg_compile_glsl_module(v->device, srcFrag, shaderc_fragment_shader, err, sizeof(err));
+
+    VkVertexInputBindingDescription vBind;
+    VkVertexInputAttributeDescription vAttrs[3];
+    mg_vertex_3d_get_layout(&vBind, vAttrs);
+
+    mg_pipeline_desc pipeDesc = {
+        .preset = MG_PIPE_PRESET_3D_OPAQUE,
+        .cullMode = VK_CULL_MODE_BACK_BIT,
+        .frontFace = VK_FRONT_FACE_CLOCKWISE,
+        .signature = &v->sig3D,
+        .vertShader = vertMod,
+        .fragShader = fragMod,
+        .colorFormat = sc->swapchainFormat,
+        .depthFormat = VK_FORMAT_D32_SFLOAT,
+        .vertexBindings = &vBind,
+        .vertexBindingCount = 1,
+        .vertexAttributes = vAttrs,
+        .vertexAttributeCount = 3
+    };
+    v->pipe3D = mg_pipeline_create(v->device, &pipeDesc);
+    pipeDesc.preset = MG_PIPE_PRESET_3D_ALPHA;
+    v->pipelines[2] = mg_pipeline_create(v->device, &pipeDesc);
+
+    vkDestroyShaderModule(v->device, vertMod, NULL);
+    vkDestroyShaderModule(v->device, fragMod, NULL);
+
+    // Pipeline de la grille
+    VkShaderModule gridVertMod = mg_shader_load("shaders/grid.vert", shaderc_vertex_shader);
+    VkShaderModule gridFragMod = mg_shader_load("shaders/grid.frag", shaderc_fragment_shader);
+    
+    mg_pipeline_desc gridDesc = {
+        .preset = MG_PIPE_PRESET_3D_ALPHA,
+        .cullMode = VK_CULL_MODE_NONE,
+        .signature = &v->sig3D,
+        .vertShader = gridVertMod,
+        .fragShader = gridFragMod,
+        .colorFormat = sc->swapchainFormat,
+        .depthFormat = VK_FORMAT_D32_SFLOAT,
+        .vertexBindings = NULL,
+        .vertexBindingCount = 0,
+        .vertexAttributes = NULL,
+        .vertexAttributeCount = 0
+    };
+    v->pipelines[1] = mg_pipeline_create(v->device, &gridDesc);
+    vkDestroyShaderModule(v->device, gridVertMod, NULL);
+    vkDestroyShaderModule(v->device, gridFragMod, NULL);
+
+    // =========================================================================
+    // 3. HEAPS, GÉOMÉTRIES & TEXTURES
+    // =========================================================================
+    mg_heap_init(&v->meshHeap, v->carte_graphique, v->device, 64 * 1024 * 1024,
+                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    
+    mg_scene_load(&v->meshHeap, "models/glTF-Sample-Assets/Models/Sponza/glTF/Sponza.gltf", &v->sponza);
+    mg_mesh_load_gltf(&v->meshHeap, "models/Suzanne.glb", &v->cubeMesh);
+
+    
+    // Marge de 16 Mo pour absorber l'alignement mémoire Vulkan des textures KTX
+    v->uploadHeap.offset = 0;
+    
+    VkDeviceSize totalHeapSize = v->sponza.totalTextureBytes + (16 * 1024 * 1024);
+    printf("Sponza totalTextureBytes = %llu Mo\n", v->sponza.totalTextureBytes / (1024 * 1024));
+    mg_heap_init_for_textures(&v->sponzaTextureHeap, v->carte_graphique, v->device, totalHeapSize);
+    printf("1. sponzaTextureHeap OK\n");
+    // Textures 1x1 par défaut
+    uint8_t whiteRGBA[4]  = { 255, 255, 255, 255 };
+    uint8_t normalRGBA[4] = { 128, 128, 255, 255 };
+    uint8_t ormRGBA[4]    = { 255, 255, 0,   255 };
+    mg_texture_create_1x1(&v->sponzaTextureHeap, &v->uploadHeap, v->graphicsQueue, v->commandPool, whiteRGBA,  VK_FORMAT_R8G8B8A8_SRGB,  &v->defaultWhiteTex);
+    mg_texture_create_1x1(&v->sponzaTextureHeap, &v->uploadHeap, v->graphicsQueue, v->commandPool, normalRGBA, VK_FORMAT_R8G8B8A8_UNORM, &v->defaultNormalTex);
+    mg_texture_create_1x1(&v->sponzaTextureHeap, &v->uploadHeap, v->graphicsQueue, v->commandPool, ormRGBA,    VK_FORMAT_R8G8B8A8_UNORM, &v->defaultOrmTex);
+
+    printf("2. Textures 1x1 OK\n");
+    // Upload des textures KTX de Sponza
+    mg_scene_upload_textures(&v->sponzaTextureHeap, &v->uploadHeap, v->graphicsQueue, v->commandPool, &v->sponza, &v->sponzaTextures,&v->sponzaTexturesCount);
+    printf("3. Upload Sponza OK\n");
+    // =========================================================================
+    // 4. MATÉRIAUX (Maintenant que v->pipe3D et v->sig3D sont prêts)
+    // =========================================================================
+    
+    // Matériau du cube/Suzanne (utilise les textures 1x1 par défaut pour Normal et ORM)
+    mg_binding_write cubeWrites[3] = {
+        { .binding = 0, .type = MG_SLOT_TEXTURE_2D, .imageView = v->tvImageView,           .sampler = v->tvSampler },
+        { .binding = 1, .type = MG_SLOT_TEXTURE_2D, .imageView = v->defaultNormalTex.view, .sampler = v->defaultNormalTex.sampler },
+        { .binding = 2, .type = MG_SLOT_TEXTURE_2D, .imageView = v->defaultOrmTex.view,    .sampler = v->defaultOrmTex.sampler }
+    };
+    mg_material_create(v->device, v->descriptorPool, "CubeMire", v->pipe3D, &v->sig3D, cubeWrites, 3, &v->cubeMaterial);
+
+    // Matériaux de Sponza
+    v->sponzaMaterialCount = v->sponza.materialCount;
+    v->sponzaMaterials = calloc(v->sponzaMaterialCount, sizeof(mg_material));
+
+    for (uint32_t m = 0; m < v->sponzaMaterialCount; m++) {
+        const mg_cpu_material* cpuMat = &v->sponza.materials[m];
+
+        const mg_texture* baseTex = (cpuMat->baseColorTexIndex >= 0 && v->sponzaTextures[cpuMat->baseColorTexIndex].view)
+            ? &v->sponzaTextures[cpuMat->baseColorTexIndex] : &v->defaultWhiteTex;
+        const mg_texture* normTex = (cpuMat->normalTexIndex >= 0 && v->sponzaTextures[cpuMat->normalTexIndex].view)
+            ? &v->sponzaTextures[cpuMat->normalTexIndex] : &v->defaultNormalTex;
+        const mg_texture* ormTex  = (cpuMat->ormTexIndex >= 0 && v->sponzaTextures[cpuMat->ormTexIndex].view)
+            ? &v->sponzaTextures[cpuMat->ormTexIndex] : &v->defaultOrmTex;
+
+        mg_binding_write matWrites[3] = {
+            { .binding = 0, .type = MG_SLOT_TEXTURE_2D, .imageView = baseTex->view, .sampler = baseTex->sampler },
+            { .binding = 1, .type = MG_SLOT_TEXTURE_2D, .imageView = normTex->view, .sampler = normTex->sampler },
+            { .binding = 2, .type = MG_SLOT_TEXTURE_2D, .imageView = ormTex->view,  .sampler = ormTex->sampler }
+        };
+
+        mg_material_create(v->device, v->descriptorPool, cpuMat->name, v->pipe3D, &v->sig3D, matWrites, 3, &v->sponzaMaterials[m]);
+    }
+
+    // 5. Nettoyage RAM CPU
+    mg_scene_free_cpu_data(&v->sponza);
+
     return true;
 }
 
+void mg_scene_free(mg_vulkan* v,mg_loaded_scene* scene) {
+// 1. Nettoyer la scène Sponza (meshes + données CPU)
+    if (scene->parts_opaque) {
+        for (uint32_t i = 0; i < scene->partCount0; i++) {
+            mg_mesh_destroy(v->device, &scene->parts_opaque[i].mesh);
+        }
+        free(scene->parts_opaque);
+        v->sponza.parts_opaque = NULL;
+        v->sponza.partCount0 = 0;
+    }
+    if (scene->parts_transparent) {
+        for (uint32_t i = 0; i < scene->partCount1; i++) {
+            mg_mesh_destroy(v->device, &scene->parts_transparent[i].mesh);
+        }
+        free(scene->parts_transparent);
+        v->sponza.parts_transparent = NULL;
+        v->sponza.partCount1 = 0;
+    }
+}
+
 void mg_destroy_3d_demo(mg_vulkan* v) {
+    
+    printf("swapchainDepthHeap : %p\n", (void*)v->swapchainDepthHeap.memory);
+    printf("vramHeap           : %p\n", (void*)v->vramHeap.memory);
+    printf("stagingLoadHeap    : %p\n", (void*)v->stagingLoadHeap.memory);
+    printf("vramBufferHeap     : %p\n", (void*)v->vramBufferHeap.memory);
+    printf("vramTextureHeap    : %p\n", (void*)v->vramTextureHeap.memory);
+    printf("uploadHeap         : %p\n", (void*)v->uploadHeap.memory);
+    printf("depthHeap          : %p\n", (void*)v->depthHeap.memory);
+    printf("meshHeap           : %p\n", (void*)v->meshHeap.memory);
+
     if (!v || v->device == VK_NULL_HANDLE) return;
 
     // 1. S'assurer que le GPU a terminé tout travail en cours
     vkDeviceWaitIdle(v->device);
 
+    // Détruire les textures par défaut 1x1
+    mg_texture_destroy(v->device, &v->defaultWhiteTex);
+    mg_texture_destroy(v->device, &v->defaultNormalTex);
+    mg_texture_destroy(v->device, &v->defaultOrmTex);
+
+    // Détruire les textures GPU de Sponza
+    if (v->sponzaTextures) {
+        for (uint32_t i = 0; i < v->sponzaTexturesCount; i++) {
+            mg_texture_destroy(v->device, &v->sponzaTextures[i]);
+        }
+        free(v->sponzaTextures);
+        v->sponzaTextures = NULL;
+    }
+
+    // Détruire les matériaux de Sponza (s'ils contiennent des buffers/sets ou juste de la RAM)
+    if (v->sponzaMaterials) {
+        free(v->sponzaMaterials);
+        v->sponzaMaterials = NULL;
+        v->sponzaMaterialCount = 0;
+    }
+    
+    
+    mg_scene_free(v,&v->sponza);
+    mg_scene_free_cpu_data(&v->sponza); // Si pas déjà appelé après l'upload GPU
+    mg_scene_free_materials_data(&v->sponza);
+    
+    /*if (v->sponzaParts) {
+    for (uint32_t i = 0; i < v->sponzaCount; i++) {
+        mg_buffer_destroy(v->device, &v->sponzaParts[i].mesh.vertexBuffer);
+        mg_buffer_destroy(v->device, &v->sponzaParts[i].mesh.indexBuffer);
+    }
+    free(v->sponzaParts);
+    v->sponzaParts = NULL;
+    v->sponzaCount = 0;
+    }*/
+    
     // 2. Détruire le Pipeline 3D
     if (v->pipe3D != VK_NULL_HANDLE) {
         vkDestroyPipeline(v->device, v->pipe3D, NULL);
         v->pipe3D = VK_NULL_HANDLE;
     }
+    
+    if (v->pipelines[1] != VK_NULL_HANDLE) {
+        vkDestroyPipeline(v->device, v->pipelines[1], NULL);
+        v->pipelines[1] = VK_NULL_HANDLE;
+    }
+
+    vkDestroyPipeline(v->device, v->pipelines[1], NULL);
 
     // 3. Nettoyer la référence du Matériau et détruire la Signature (PipelineLayout)
     memset(&v->cubeMaterial, 0, sizeof(v->cubeMaterial));
@@ -1053,6 +1427,12 @@ void mg_destroy_3d_demo(mg_vulkan* v) {
     // 5. Libérer les Heaps VRAM (vkFreeMemory)
     mg_heap_destroy(&v->depthHeap);
     mg_heap_destroy(&v->meshHeap);
+    // 5. Libérer les Heaps VRAM (vkFreeMemory)
+   
+    mg_heap_destroy(&v->vramTextureHeap); // <-- Le bloc de 259 Mo
+    mg_heap_destroy(&v->vramBufferHeap);  // (par sécurité si initialisé)
+    mg_heap_destroy(&v->uploadHeap);      // (par sécurité si initialisé)
+    mg_heap_destroy(&v->sponzaTextureHeap);
 }
 
 
@@ -1079,7 +1459,7 @@ void mg_trigger_shader_compile(mg_vulkan* v,uint32_t pslot) {
         .layout = &v->tvLayout,
         .vertShader = vertMod,
         .fragShader = newFrag,
-        .colorFormat = Vswapchain.swapchainFormat,
+        .colorFormat = Vswapchain_Static.swapchainFormat,
         .enableBlend = true
     };
 
@@ -1096,15 +1476,72 @@ void mg_trigger_shader_compile(mg_vulkan* v,uint32_t pslot) {
     }
 }
 
+
+/*
+bool Test_gltf(void) {
+        // 1. Parser le fichier (.glb ou .gltf) et charger les buffers binaires
+        cgltf_options options = {0};
+        cgltf_data* data = NULL;
+        if (cgltf_parse_file(&options, "models/Suzanne.glb", &data) != cgltf_result_success) {
+            printf("Erreur parsing glTF\n");
+            return false;
+        }
+        if (cgltf_load_buffers(&options, data, "models/Suzanne.glb") != cgltf_result_success) {
+            cgltf_free(data);
+            return false;
+        }
+
+// 2. Récupérer la première primitive du premier mesh
+        cgltf_primitive* prim = &data->meshes[0].primitives[0];
+
+        // 3. Trouver les accesseurs (POSITION, NORMAL, TEXCOORD_0)
+        cgltf_accessor *posAcc = NULL, *normAcc = NULL, *uvAcc = NULL;
+        for (cgltf_size i = 0; i < prim->attributes_count; i++) {
+            cgltf_attribute* attr = &prim->attributes[i];
+            if (attr->type == cgltf_attribute_type_position) posAcc = attr->data;
+            if (attr->type == cgltf_attribute_type_normal)   normAcc = attr->data;
+            if (attr->type == cgltf_attribute_type_texcoord && attr->index == 0) uvAcc = attr->data;
+        }
+
+        // 4. Lire les sommets dans ton format entrelacé (pos + normal + uv)
+        size_t vertexCount = posAcc->count;
+        mg_vertex_3d* vertices = malloc(vertexCount * sizeof(mg_vertex_3d)); // Adapte avec ton struct vertex
+
+        for (size_t i = 0; i < vertexCount; i++) {
+            // cgltf_accessor_read_float gère automatiquement le stride, l'offset et les conversions !
+            cgltf_accessor_read_float(posAcc, i, vertices[i].pos, 3);
+            
+            if (normAcc) cgltf_accessor_read_float(normAcc, i, vertices[i].normal, 3);
+            else         { vertices[i].normal[0] = 0; vertices[i].normal[1] = 1; vertices[i].normal[2] = 0; }
+            
+            if (uvAcc)   cgltf_accessor_read_float(uvAcc, i, vertices[i].uv, 2);
+            else         { vertices[i].uv[0] = 0; vertices[i].uv[1] = 0; }
+        }
+
+        // 5. Lire les indices en uint32_t (même si le glTF les stocke en uint8 ou uint16)
+        size_t indexCount = prim->indices->count;
+        uint32_t* indices = malloc(indexCount * sizeof(uint32_t));
+        for (size_t i = 0; i < indexCount; i++) {
+            indices[i] = (uint32_t)cgltf_accessor_read_index(prim->indices, i);
+        }
+
+        // 6. Ici, tu envoies `vertices` et `indices` dans ton `mg_mesh` Vulkan !
+        // ...
+
+        // 7. Nettoyage
+        free(vertices);
+        free(indices);
+        cgltf_free(data);
+}*/
 // ============================================================================
 // NEXT FRAME
 // ============================================================================
 void mg_gui_draw_shader_editor(mg_vulkan* v);
 
-
+#include <math.h>
 void mg_vulkan_next_frame(uint32_t win_width, uint32_t win_height) {
-    mg_vulkan* v = &V;
-    mg_swapchain* sc = &Vswapchain;
+    mg_vulkan* v = &Vvulkan_Static;
+    mg_swapchain* sc = &Vswapchain_Static;
 
     if (win_width == 0 || win_height == 0) {
         Sleep(10);
@@ -1145,20 +1582,6 @@ void mg_vulkan_next_frame(uint32_t win_width, uint32_t win_height) {
     // 4. Réinitialiser le curseur de la tranche Ring Buffer correspondant à cette frame
     mg_ring_begin_frame(&v->frameRing, v->currentFrame);
                                           
-
-
-
-
-
-
-
-
-
-
-
-
-
-
     // 5. Préparation UI & Enregistrement des commandes dans frame->commandBuffer
     mg_tick();
     mg_gui_new_frame();
@@ -1174,46 +1597,46 @@ void mg_vulkan_next_frame(uint32_t win_width, uint32_t win_height) {
     };
     vkBeginCommandBuffer(cmd, &beginInfo);
 
-  if (g_tv_vram.dirty) {
-                        g_tv_vram.dirty = false;
-                        size_t bytes = TV_WIDTH * TV_HEIGHT * sizeof(uint32_t);
-                        mg_frame_alloc upload = mg_ring_alloc_raw(&v->frameRing, bytes, 16);
-                        memcpy(upload.cpuPtr, g_tv_vram.pixels, bytes);
+    if (g_tv_vram.dirty) {
+            g_tv_vram.dirty = false;
+            size_t bytes = TV_WIDTH * TV_HEIGHT * sizeof(uint32_t);
+            mg_frame_alloc upload = mg_ring_alloc_raw(&v->frameRing, bytes, 16);
+            memcpy(upload.cpuPtr, g_tv_vram.pixels, bytes);
 
-                        VkImageMemoryBarrier2 toTransfer = {
-                            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-                            .srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                            .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
-                            .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                            .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-                            .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                            .image = v->tvImage,
-                            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 }
-                        };
-                        VkDependencyInfo dep1 = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &toTransfer };
-                        vkCmdPipelineBarrier2(cmd, &dep1);
+            VkImageMemoryBarrier2 toTransfer = {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                .srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+                .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+                .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                .image = v->tvImage,
+                .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 }
+            };
+            VkDependencyInfo dep1 = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &toTransfer };
+            vkCmdPipelineBarrier2(cmd, &dep1);
 
-                        VkBufferImageCopy region = {
-                            .bufferOffset = upload.dynamicOffset,
-                            .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
-                            .imageExtent = { TV_WIDTH, TV_HEIGHT, 1 }
-                        };
-                        vkCmdCopyBufferToImage(cmd, v->frameRing.buffer, v->tvImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+            VkBufferImageCopy region = {
+                .bufferOffset = upload.dynamicOffset,
+                .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+                .imageExtent = { TV_WIDTH, TV_HEIGHT, 1 }
+            };
+            vkCmdCopyBufferToImage(cmd, v->frameRing.buffer, v->tvImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
 
-                        VkImageMemoryBarrier2 toShader = {
-                            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-                            .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
-                            .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                            .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                            .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
-                            .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                            .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                            .image = v->tvImage,
-                            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 }
-                        };
-                        VkDependencyInfo dep2 = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &toShader };
-                        vkCmdPipelineBarrier2(cmd, &dep2);
-                    }
+            VkImageMemoryBarrier2 toShader = {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+                .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                .image = v->tvImage,
+                .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 }
+            };
+            VkDependencyInfo dep2 = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &toShader };
+            vkCmdPipelineBarrier2(cmd, &dep2);
+    }
 
 
     VkClearValue clearColor = { .color = {{ 0.10f, 0.11f, 0.13f, 1.0f }} }; // Fond gris foncé
@@ -1225,16 +1648,34 @@ void mg_vulkan_next_frame(uint32_t win_width, uint32_t win_height) {
         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
         .clearValue = clearColor
     };
-    VkRenderingInfo renderingInfo = {
-        .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
-        .renderArea = { {0, 0}, sc->swapchainExtent },
-        .layerCount = 1,
-        .colorAttachmentCount = 1,
-        .pColorAttachments = &colorAttachment
-    };
+   
 
-        // 1. AVANT vkCmdBeginRendering : UNDEFINED -> COLOR_ATTACHMENT_OPTIMAL
-        VkImageMemoryBarrier2 barrierToRender = {
+    /*
+    // 1. AVANT vkCmdBeginRendering : UNDEFINED -> COLOR_ATTACHMENT_OPTIMAL
+    VkImageMemoryBarrier2 barrierToRender = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+        .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+        .srcAccessMask = 0,
+        .dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+        .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+        .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+        .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        .image = sc->swapchainImages[imageIndex],
+        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 }
+    };
+    VkDependencyInfo depToRender = {
+        .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+        .imageMemoryBarrierCount = 1,
+        .pImageMemoryBarriers = &barrierToRender
+    };
+    vkCmdPipelineBarrier2(cmd, &depToRender);
+
+    mg_texture_transition(cmd, &v->depthTex, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    */
+
+    // 1. AVANT vkCmdBeginRendering : Couleur ET Profondeur en un seul appel !
+    VkImageMemoryBarrier2 barriers[2] = {
+        {
             .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
             .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
             .srcAccessMask = 0,
@@ -1244,197 +1685,276 @@ void mg_vulkan_next_frame(uint32_t win_width, uint32_t win_height) {
             .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
             .image = sc->swapchainImages[imageIndex],
             .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 }
-        };
-        VkDependencyInfo depToRender = {
-            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-            .imageMemoryBarrierCount = 1,
-            .pImageMemoryBarriers = &barrierToRender
-        };
-        vkCmdPipelineBarrier2(cmd, &depToRender);
+        },
+        {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+            .srcAccessMask = 0,
+            .dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+            .dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+            .newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            .image = sc->depthImage,
+            .subresourceRange = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1 }
+        }
+    };
 
-        mg_texture_transition(cmd, &v->depthTex, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    VkDependencyInfo depToRender = {
+        .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+        .imageMemoryBarrierCount = 2,
+        .pImageMemoryBarriers = barriers
+    };
+    vkCmdPipelineBarrier2(cmd, &depToRender);
 
-VkRenderingAttachmentInfo depthAttachment = {
-    .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-    .imageView = v->depthTex.view,
-    .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-    .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
-    .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
-    .clearValue = { .depthStencil = { 1.0f, 0 } }
-};
+    // Supprime mg_texture_transition(cmd, &v->depthTex, ...); !
 
-       
-        
-
-                vkCmdBeginRendering(cmd, &renderingInfo);
-
-   
+    VkRenderingAttachmentInfo depthAttachment = {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+        .imageView = sc->depthImageView,
+        .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+        .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+        .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+        .clearValue = { .depthStencil = { 1.0f, 0 } }
+    };
+    VkRenderingInfo renderingInfo = {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+        .renderArea = { {0, 0}, sc->swapchainExtent },
+        .layerCount = 1,
+        .colorAttachmentCount = 1,
+        .pColorAttachments = &colorAttachment,
+        .pDepthAttachment = &depthAttachment
+    };
+       vkCmdBeginRendering(cmd, &renderingInfo);
     
-                    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->pipelines[0]);
-                    frame->pipeline_state = PIPELINE_USED;
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->pipelines[0]);
+            frame->pipeline_state = PIPELINE_USED;
 
-                    VkViewport viewport = { 0.0f, 0.0f, (float)sc->swapchainExtent.width, (float)sc->swapchainExtent.height, 0.0f, 1.0f };
-                    VkRect2D scissor = { {0, 0}, sc->swapchainExtent };
-                    vkCmdSetViewport(cmd, 0, 1, &viewport);
-                    vkCmdSetScissor(cmd, 0, 1, &scissor);
+            VkViewport viewport = { 0.0f, 0.0f, (float)sc->swapchainExtent.width, (float)sc->swapchainExtent.height, 0.0f, 1.0f };
+            VkRect2D scissor = { {0, 0}, sc->swapchainExtent };
+            vkCmdSetViewport(cmd, 0, 1, &viewport);
+            vkCmdSetScissor(cmd, 0, 1, &scissor);
 
-                    mg_layout_bind(cmd, &v->tvLayout, NULL);
+            mg_layout_bind(cmd, &v->tvLayout, NULL);
 
-                    // Calcul du ratio 4:3 (ou 16:10) centré pour que l'écran 8-bits ne soit pas déformé
-                    float winAspect = (float)sc->swapchainExtent.width / (float)sc->swapchainExtent.height;
-                    float tvAspect  = (float)TV_WIDTH / (float)TV_HEIGHT; // 1.6f (320/200)
-                    QuadPushConstants pc = { .pos = { 0.0f, 0.0f }, .scale = { 1.0f, 1.0f } };
-                    if (winAspect > tvAspect) {
-                        pc.scale[0] = tvAspect / winAspect; // Bandes noires à gauche/droite (Pillarbox)
-                    } else {
-                        pc.scale[1] = winAspect / tvAspect; // Bandes noires en haut/bas (Letterbox)
-                    }
+            // Calcul du ratio 4:3 (ou 16:10) centré pour que l'écran 8-bits ne soit pas déformé
+            float winAspect = (float)sc->swapchainExtent.width / (float)sc->swapchainExtent.height;
+            float tvAspect  = (float)TV_WIDTH / (float)TV_HEIGHT; // 1.6f (320/200)
+            QuadPushConstants pc = { .pos = { 0.0f, 0.0f }, .scale = { 1.0f, 1.0f } };
+            if (winAspect > tvAspect) {
+                pc.scale[0] = tvAspect / winAspect; // Bandes noires à gauche/droite (Pillarbox)
+            } else {
+                pc.scale[1] = winAspect / tvAspect; // Bandes noires en haut/bas (Letterbox)
+            }
 
-                    vkCmdPushConstants(cmd, v->tvLayout.pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), &pc);
-                    vkCmdDraw(cmd, 6, 1, 0, 0);
+            vkCmdPushConstants(cmd, v->tvLayout.pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), &pc);
+            vkCmdDraw(cmd, 6, 1, 0, 0);
   
-    
-    
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-        
-       
 
-                                        // Allouer le UBO global de la frame dans le Ring Buffer
-                                uint32_t globalOffset = 0;
-                                mg_global_frame_ubo* ubo = MG_RING_PUSH_UBO(&v->frameRing, mg_global_frame_ubo, &globalOffset);
 
-                                float aspect = (float)sc->swapchainExtent.width / (float)sc->swapchainExtent.height;
-                                mg_mat4_perspective_vk(ubo->proj, 1.0472f, aspect, 0.1f, 100.0f); // FOV 60°
-                                float eye[3] = { 0.0f, 0.6f, 2.4f }, center[3] = { 0.0f, 0.0f, 0.0f }, vup[3] = { 0.0f, 1.0f, 0.0f };
-                                mg_mat4_look_at(ubo->view, eye, center, vup);
+            // Allouer le UBO global de la frame dans le Ring Buffer
+            uint32_t globalOffset = 0;
+            mg_global_frame_ubo* ubo = MG_RING_PUSH_UBO(&v->frameRing, mg_global_frame_ubo, &globalOffset);
 
-                                // Animation de rotation du cube
-                                static float angle = 0.0f;
-                                angle += 0.015f;
-                                float rotY[16], rotX[16];
-                                mg_mat4_rotate_y(rotY, angle);
-                                mg_mat4_rotate_x(rotX, angle * 0.6f);
+            float aspect = (float)sc->swapchainExtent.width / (float)sc->swapchainExtent.height;
+            mg_mat4_perspective_vk(ubo->proj, 1.0472f, aspect, 0.1f, 100.0f); // FOV 60°
+            float eye[3] = { 0.0f, 0.6f, 2.4f }, center[3] = { 0.0f, 0.0f, 0.0f }, vup[3] = { 0.0f, 1.0f, 0.0f };
+            mg_mat4_look_at(ubo->view, eye, center, vup);
 
-                                mg_object_push_constants objPC = { .color = { 1.0f, 1.0f, 1.0f, 1.0f } };
-                                mg_mat4_mul(objPC.model, rotY, rotX);
+            // Animation de rotation du cube
+            static float angle = 0.0f;
+            angle += 0.015f;
+            float rotY[16], rotX[16];
+            mg_mat4_rotate_y(rotY, angle);
+            mg_mat4_rotate_x(rotX, angle * 0.6f);
 
-                                /*sn_Interface* itf = mg_get();
+            mg_object_push_constants objPC = { .color = { 1.0f, 1.0f, 1.0f, 1.0f } };
+            mg_mat4_mul(objPC.model, rotY, rotX);
+
+            sn_Interface* itf = mg_get();
+
+            ubo->lightCount = 4;
+
+            // Exemple : 4 torches chaudes autour de la scène (adapte les coordonnées selon l'échelle de ta scène)
+            float flicker1 = 1.0f + 0.12f * sinf(itf->level_time * 7.3f);
+            float flicker2 = 1.0f + 0.12f * cosf(itf->level_time * 6.1f);
+
+            // Lumière 0 : Torche orange chaude
+            ubo->lights[0] = (mg_PointLight){ { -4.5f, 2.0f, -2.0f, 18.0f }, { 1.0f, 0.55f, 0.15f, 18.0f * flicker1 } };
+            // Lumière 1 : Torche ambrée
+            ubo->lights[1] = (mg_PointLight){ {  4.5f, 2.0f, -2.0f, 18.0f }, { 1.0f, 0.60f, 0.20f, 18.0f * flicker2 } };
+            // Lumière 2 : Lumière froide bleutée (contraste studio / clair de lune)
+            ubo->lights[2] = (mg_PointLight){ { -4.5f, 2.0f,  2.0f, 18.0f }, { 0.35f, 0.65f, 1.0f, 14.0f } };
+            // Lumière 3 : Torche chaude opposée
+            ubo->lights[3] = (mg_PointLight){ {  4.5f, 2.0f,  2.0f, 18.0f }, { 1.0f, 0.50f, 0.15f, 18.0f * flicker1 } };
+
+
+
+
+
+
+
+            float fwd = 0.0f, right = 0.0f, up = 0.0f;
+            if (itf->Keys[17].pressed) fwd   += 1.0f;
+            if (itf->Keys[31].pressed) fwd   -= 1.0f;
+            if (itf->Keys[32].pressed) right += 1.0f;
+            if (itf->Keys[30].pressed) right -= 1.0f;
+            if (itf->Keys[46].pressed) up    += 1.0f;
+            if (itf->Keys[18].pressed) up    -= 1.0f;
+
+            mg_pga_camera_update(&v->cam3D, fwd, right, up, -itf->delta_smoothX , -itf->delta_smoothY , itf->delta_time);
+            itf->delta_directX = itf->delta_directY = 0.0f;
+            mg_pga_camera_get_view(&v->cam3D, ubo->view);
+
+            /*sn_Interface* itf = mg_get();
+
+            float dYaw = 0.0f, dPitch = 0.0f, panX = 0.0f, panY = 0.0f;
+            if (itf->MouseBt[1].pressed) { // Clic droit maintenu (adapte l'index si besoin : 1 = droit, 2 = milieu)
+                if (itf->Keys[42].pressed) { // LShift maintenu -> Pan de la cible
+                    panX = itf->delta_directX * 200.0f;
+                    panY = itf->delta_directY * 200.0f;
+                } else {
+                    dYaw   = -itf->delta_directX;
+                    dPitch = -itf->delta_directY;
+                }
+            }
+
+        mg_pga_camera_orbit(&v->cam3D, dYaw, dPitch, (float)itf->wheelDelta, panX, panY);
+        itf->delta_directX = itf->delta_directY = 0.0f;
+
+        mg_pga_camera_get_view(&v->cam3D, ubo->view);*/
+
+        // Rendu unifié en 3 appels !
+        /*mg_render_pass_ctx pass3D;
+        mg_render_begin_pass(&pass3D, cmd, v->sig3D.pipelineLayout, v->globalSet3D, globalOffset);
+        mg_render_bind_material(&pass3D, &v->cubeMaterial, &objPC);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->pipe3D);
+
+        for (uint32_t i = 0; i < v->sponza.partCount; i++) {
+            memcpy(objPC.model, v->sponza.parts[i].model, sizeof(float) * 16);
+            vkCmdPushConstants(
+                cmd,
+                v->sig3D.pipelineLayout,
+                VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                0,
+                sizeof(ObjectPushConstants),
+                &objPC
+            );
+
+            VkDeviceSize offset = 0;
+            vkCmdBindVertexBuffers(cmd, 0, 1, &v->sponza.parts[i].mesh.vertexBuffer.handle, &offset);
+            vkCmdBindIndexBuffer(cmd, v->sponza.parts[i].mesh.indexBuffer.handle, 0, VK_INDEX_TYPE_UINT32);
+            vkCmdDrawIndexed(cmd, v->sponza.parts[i].mesh.indexCount, 1, 0, 0, 0);
+        }*/
+       mg_render_pass_ctx pass3D;
+        mg_render_begin_pass(&pass3D, cmd, v->sig3D.pipelineLayout, v->globalSet3D, globalOffset);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->pipe3D);
+
+        for (uint32_t i = 0; i < v->sponza.partCount0; i++) {
+            int32_t matIdx = v->sponza.parts_opaque[i].materialIndex;
+
+            // 1. Binder la texture (set = 1) et récupérer la couleur de base du matériau
+            if (matIdx >= 0 && (uint32_t)matIdx < v->sponzaMaterialCount) {
+                mg_render_bind_material(&pass3D, &v->sponzaMaterials[matIdx], &objPC);
+            } else {
+                mg_render_bind_material(&pass3D, &v->cubeMaterial, &objPC);
+            }
+
+            // 2. Mettre à jour la matrice model et envoyer les Push Constants
+            // Dans ta boucle for (uint32_t i = 0; i < v->sponza.partCount; i++)
+                // Dans ta boucle for (uint32_t i = 0; i < v->sponza.partCount; i++)
+                memcpy(objPC.model, v->sponza.parts_opaque[i].model, sizeof(float) * 16);
+
+                // Récupérer les facteurs PBR du matériau glTF (avec fallback 1.0f / 0.0f)
+                float metallic  = 1.0f;
+                float roughness = 1.0f;
+                if (matIdx >= 0 && (uint32_t)matIdx < v->sponzaMaterialCount) {
+                    metallic  = v->sponza.materials[matIdx].metallicFactor;
+                    roughness = v->sponza.materials[matIdx].roughnessFactor;
+                }
+                objPC.params[0] = metallic;
+                objPC.params[1] = roughness;
+
+                // Position de la caméra en espace monde (pour les reflets spéculaires)
+                objPC.extra[0] = v->cam3D.pos[0];
+                objPC.extra[1] = v->cam3D.pos[1];
+                objPC.extra[2] = v->cam3D.pos[2];
+                objPC.extra[3] = 1.0f;
+
+            vkCmdPushConstants(
+                cmd,
+                v->sig3D.pipelineLayout,
+                VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                0,
+                sizeof(ObjectPushConstants),
+                &objPC
+            );
+
+            // 3. Dessiner la primitive
+            VkDeviceSize offset = 0;
+            vkCmdBindVertexBuffers(cmd, 0, 1, &v->sponza.parts_opaque[i].mesh.vertexBuffer.handle, &offset);
+            vkCmdBindIndexBuffer(cmd, v->sponza.parts_opaque[i].mesh.indexBuffer.handle, 0, VK_INDEX_TYPE_UINT32);
+            vkCmdDrawIndexed(cmd, v->sponza.parts_opaque[i].mesh.indexCount, 1, 0, 0, 0);
+        }
+
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->pipelines[2]);
         
-                                float fwd = 0.0f, right = 0.0f, up = 0.0f;
-                                if (itf->Keys[17].pressed) fwd   += 1.0f;
-                                if (itf->Keys[31].pressed) fwd   -= 1.0f;
-                                if (itf->Keys[32].pressed) right += 1.0f;
-                                if (itf->Keys[30].pressed) right -= 1.0f;
-                                if (itf->Keys[46].pressed) up    += 1.0f;
-                                if (itf->Keys[18].pressed) up    -= 1.0f;
+        for (uint32_t i = 0; i < v->sponza.partCount1; i++) {
+            int32_t matIdx = v->sponza.parts_transparent[i].materialIndex;
 
-                                mg_pga_camera_update(&v->cam3D, fwd, right, up, itf->radX , itf->radY , itf->delta_time);
-                                itf->radX = itf->radY = 0.0f;
-                                mg_pga_camera_get_view(&v->cam3D, ubo->view);*/
+            // 1. Binder la texture (set = 1) et récupérer la couleur de base du matériau
+            if (matIdx >= 0 && (uint32_t)matIdx < v->sponzaMaterialCount) {
+                mg_render_bind_material(&pass3D, &v->sponzaMaterials[matIdx], &objPC);
+            } else {
+                mg_render_bind_material(&pass3D, &v->cubeMaterial, &objPC);
+            }
 
-                                sn_Interface* itf = mg_get();
+            // 2. Mettre à jour la matrice model et envoyer les Push Constants
+            // Dans ta boucle for (uint32_t i = 0; i < v->sponza.partCount; i++)
+                // Dans ta boucle for (uint32_t i = 0; i < v->sponza.partCount; i++)
+                memcpy(objPC.model, v->sponza.parts_transparent[i].model, sizeof(float) * 16);
 
-                                float dYaw = 0.0f, dPitch = 0.0f, panX = 0.0f, panY = 0.0f;
-                                if (itf->MouseBt[1].pressed) { // Clic droit maintenu (adapte l'index si besoin : 1 = droit, 2 = milieu)
-                                    if (itf->Keys[42].pressed) { // LShift maintenu -> Pan de la cible
-                                        panX = itf->radX * 200.0f;
-                                        panY = itf->radY * 200.0f;
-                                    } else {
-                                        dYaw   = -itf->radX;
-                                        dPitch = -itf->radY;
-                                    }
-                                }
+                // Récupérer les facteurs PBR du matériau glTF (avec fallback 1.0f / 0.0f)
+                float metallic  = 1.0f;
+                float roughness = 1.0f;
+                if (matIdx >= 0 && (uint32_t)matIdx < v->sponzaMaterialCount) {
+                    metallic  = v->sponza.materials[matIdx].metallicFactor;
+                    roughness = v->sponza.materials[matIdx].roughnessFactor;
+                }
+                objPC.params[0] = metallic;
+                objPC.params[1] = roughness;
+                objPC.params[2] = v->sponza.materials[matIdx].transmissionFactor;
 
-                                mg_pga_camera_orbit(&v->cam3D, dYaw, dPitch, (float)itf->wheelDelta, panX, panY);
-                                itf->radX = itf->radY = 0.0f;
+                // Position de la caméra en espace monde (pour les reflets spéculaires)
+                objPC.extra[0] = v->cam3D.pos[0];
+                objPC.extra[1] = v->cam3D.pos[1];
+                objPC.extra[2] = v->cam3D.pos[2];
+                objPC.extra[3] = 1.0f;
 
-                                mg_pga_camera_get_view(&v->cam3D, ubo->view);
+            vkCmdPushConstants(
+                cmd,
+                v->sig3D.pipelineLayout,
+                VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                0,
+                sizeof(ObjectPushConstants),
+                &objPC
+            );
 
-                                // Rendu unifié en 3 appels !
-                                mg_render_pass_ctx pass3D;
-                                mg_render_begin_pass(&pass3D, cmd, v->sig3D.pipelineLayout, v->globalSet3D, globalOffset);
-                                mg_render_bind_material(&pass3D, &v->cubeMaterial, &objPC);
-                                mg_mesh_draw(cmd, &v->cubeMesh);
+            // 3. Dessiner la primitive
+            VkDeviceSize offset = 0;
+            vkCmdBindVertexBuffers(cmd, 0, 1, &v->sponza.parts_transparent[i].mesh.vertexBuffer.handle, &offset);
+            vkCmdBindIndexBuffer(cmd, v->sponza.parts_transparent[i].mesh.indexBuffer.handle, 0, VK_INDEX_TYPE_UINT32);
+            vkCmdDrawIndexed(cmd, v->sponza.parts_transparent[i].mesh.indexCount, 1, 0, 0, 0);
+        }
+                        
+        
+        
+        
+        
+        
+        //mg_mesh_draw(cmd, &v->cubeMesh);
+
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->pipelines[1]);
+        vkCmdDraw(cmd, 6, 1, 0, 0);
 
         // --> Dessin des fenêtres ImGui !
         mg_gui_render(cmd);

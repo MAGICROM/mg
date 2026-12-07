@@ -114,8 +114,8 @@ VkPipeline mg_pipeline_create(VkDevice device, const mg_pipeline_desc* desc) {
         .depthClampEnable = VK_FALSE,
         .rasterizerDiscardEnable = VK_FALSE,
         .polygonMode = polygonMode,
-        .cullMode = cullMode,
-        .frontFace = frontFace,
+        .cullMode = desc->cullMode,
+        .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE,
         .depthBiasEnable = VK_FALSE,
         .lineWidth = 1.0f
     };

@@ -74,7 +74,10 @@ void mg_gui_init_vulkan(const mg_gui_vk_info* info) {
     init_info.PipelineInfoMain.PipelineRenderingCreateInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR;
     init_info.PipelineInfoMain.PipelineRenderingCreateInfo.colorAttachmentCount = 1;
     init_info.PipelineInfoMain.PipelineRenderingCreateInfo.pColorAttachmentFormats = &info->swapchain_format;
-
+    
+    // Set depth attachment format to VK_FORMAT_D32_SFLOAT for depth testing
+    init_info.PipelineInfoMain.PipelineRenderingCreateInfo.depthAttachmentFormat = VK_FORMAT_D32_SFLOAT;
+    
     ImGui_ImplVulkan_Init(&init_info);
     g_imgui_ready = true; // Les 2 backends (Win32 + Vulkan) sont prêts !
 
@@ -163,7 +166,7 @@ void mg_gui_draw_ui(void) {
 
         ImGui::Separator();
         ImGui::Text("Souris HID Delta : (%ld, %ld)", ifc->mdX, ifc->mdY);
-        ImGui::Text("Souris Rad       : (%.2f, %.2f)", ifc->radX, ifc->radY);
+        ImGui::Text("Souris Rad       : (%.5f, %.5f)", ifc->delta_smoothX, ifc->delta_smoothY);
         ImGui::Text("Molette          : %d (Zoom: %.2f)", ifc->wheelDelta, ifc->base);
         ImGui::Text("Boutons Souris   : G:%d  D:%d  M:%d",
             ifc->MouseBt[0].pressed, ifc->MouseBt[1].pressed, ifc->MouseBt[2].pressed);

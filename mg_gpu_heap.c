@@ -202,6 +202,7 @@ static bool mg_is_depth_format(VkFormat format) {
 bool mg_texture_create(mg_gpu_heap* heap, const mg_texture_desc* desc, mg_texture* outTex) {
     if (!heap || !desc || !outTex || desc->width == 0 || desc->height == 0) return false;
 
+    printf("[HEAP ALLOC] handle=%p | size=%llu Mo\n", (void*)heap->memory, heap->capacity / (1024*1024));
     outTex->image = VK_NULL_HANDLE;
     outTex->view = VK_NULL_HANDLE;
     outTex->sampler = VK_NULL_HANDLE;

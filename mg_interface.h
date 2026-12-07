@@ -38,9 +38,12 @@ typedef struct sn_Interface
 
 	long mX; 		//Delta de HID ou Position de HID
 	long mY;
+
+	float delta_smoothX; 	//Delta de la souris smooth
+	float delta_smoothY;
 	
-	float radX; 	//Integration de HID borné sur -1 a 1
-	float radY;
+	float delta_directX; 	//Delta discret direct
+	float delta_directY;
 
 	float wfX; 		//Window -1 1 et aspect ration
 	float wfY;
@@ -155,9 +158,14 @@ inline static long long sn_interface_tick(sn_Interface* ifc){
 	ifc->fps = 0.0f;
 	for(volatile int i = 0; i < 128; i++)ifc->fps += fpss[i];
 	ifc->fps /= 128.0;
-	ifc->delta_time = ifc->fps;
+	float dt = ifc->delta_time = ifc->fps;
 	ifc->level_time += ifc->delta_time;
 	ifc->fps = (ifc->delta_time > 0.0) ? (1.0 / ifc->delta_time) : 0.0;
+
+	sn_interface.delta_smoothX = sn_interface.delta_directX * 0.28f * dt; 
+	sn_interface.delta_smoothY = sn_interface.delta_directY * 0.28f * dt;  
+	sn_interface.delta_directX -= sn_interface.delta_smoothX;
+	sn_interface.delta_directY -= sn_interface.delta_smoothY;
 
 	if(ifc->MouseBt[0].pressed)ifc->MouseBt[0].duration = ifc->c_start - ifc->MouseBt[0].timestamp;
 	if(ifc->MouseBt[1].pressed)ifc->MouseBt[1].duration = ifc->c_start - ifc->MouseBt[1].timestamp;
@@ -201,10 +209,9 @@ void mg_mouse(RAWINPUT* raw){
 			sn_interface.mdY = raw->data.mouse.lLastY;
 			sn_interface.mdX = raw->data.mouse.lLastX;
 		}
-		sn_interface.mX = raw->data.mouse.lLastX;
-		sn_interface.mY = raw->data.mouse.lLastY;
-		sn_interface.radX = (float)sn_interface.mdX * 0.0152f;
-		sn_interface.radY = (float)sn_interface.mdY * 0.0152f;
+		
+		sn_interface.delta_directX += (float)sn_interface.mdX;
+		sn_interface.delta_directY += (float)sn_interface.mdY;
 		
 		MOUSE_INPUT(0, RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP)
 		MOUSE_INPUT(1, RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_UP)

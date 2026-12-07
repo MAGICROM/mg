@@ -136,9 +136,10 @@ void mg_pga_motor_to_mat4(mg_pga_motor m, float outMat[16]) {
     outMat[10] = 1.0f - 2.0f * (xx + yy);
 
     // Extraction de la translation t = -2 * (R_part * ~Ideal_part)
-    float tx = -2.0f * (m.s * m.e01 - m.e23 * m.e0123 + m.e31 * m.e03 - m.e12 * m.e02);
-    float ty = -2.0f * (m.s * m.e02 - m.e31 * m.e0123 + m.e12 * m.e01 - m.e23 * m.e03);
-    float tz = -2.0f * (m.s * m.e03 - m.e12 * m.e0123 + m.e23 * m.e02 - m.e31 * m.e01);
+    // Extraction exacte de la translation issue du produit sandwich M * P * ~M
+    float tx = -2.0f * (m.s * m.e01 + m.e23 * m.e0123 - m.e31 * m.e03 + m.e12 * m.e02);
+    float ty = -2.0f * (m.s * m.e02 + m.e31 * m.e0123 - m.e12 * m.e01 + m.e23 * m.e03);
+    float tz = -2.0f * (m.s * m.e03 + m.e12 * m.e0123 - m.e23 * m.e02 + m.e31 * m.e01);
 
     outMat[12] = tx;
     outMat[13] = ty;
@@ -185,7 +186,7 @@ void mg_pga_camera_update(
     }
 
     mg_pga_motor trans = mg_pga_translator(cam->pos[0], cam->pos[1], cam->pos[2]);
-    cam->motor = mg_pga_normalize(mg_pga_mul(trans, rot));
+    cam->motor = mg_pga_normalize(mg_pga_mul(rot, trans));
 }
 
 void mg_pga_camera_get_view(const mg_pga_camera* cam, float outView[16]) {

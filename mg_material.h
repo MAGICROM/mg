@@ -10,6 +10,11 @@ extern "C" {
 
 #define MG_MAX_MATERIAL_PARAMS 8
 
+typedef struct mg_PointLight {
+    float position[4]; // xyz = pos, w = radius
+    float color[4];    // rgb = color, w = intensity
+}mg_PointLight;
+
 // 1. CONTRAT GLOBAL DE FRAME (Set 0 - Bindé 1 fois par frame via mg_frame_ring)
 typedef struct {
     float view[16];          // Matrice View (identique en 2D, caméra en 3D)
@@ -17,6 +22,9 @@ typedef struct {
     float time;              // Temps écoulé (secondes)
     float deltaTime;         // Delta time de la frame
     float resolution[2];     // Résolution de la cible de rendu (largeur, hauteur)
+    int lightCount;          // Nombres de lumières
+    float _pad[3];           // Padding obligatoire pour aligner lights[] sur 16 octets (std140)
+    mg_PointLight lights[4];    // Des lumières
 } mg_global_frame_ubo;
 
 // 2. PUSH CONSTANTS UNIVERSELLES D'UN OBJET / DRAW CALL (128 octets - garanti par Vulkan)
