@@ -60,6 +60,9 @@ typedef struct {
 typedef struct {
     mg_mesh mesh;
     float model[16];
+    float bb_min[3];
+    float bb_max[3];
+    bool isAlphaMasked;
     int32_t materialIndex; // <-- -1 si aucun matériau
 } mg_scene_part;
 

@@ -11,7 +11,7 @@ static VkDescriptorType mg_to_vk_descriptor_type(mg_slot_type type) {
     }
 }
 
-bool mg_set_layout_create(
+bool mg_create_set_layout(
     VkDevice device,
     const mg_set_binding_desc* bindings,
     uint32_t bindingCount,
@@ -128,7 +128,7 @@ VkDescriptorSet mg_descriptor_create(
     return set;
 }
 
-bool mg_signature_create(
+bool mg_create_pipelayout(
     VkDevice device,
     const mg_set_layout* setLayouts,
     uint32_t setCount,
@@ -206,7 +206,7 @@ bool mg_layout_build(
     }
 
     mg_set_layout setLayout;
-    if (!mg_set_layout_create(device, descs, slotCount, &setLayout)) {
+    if (!mg_create_set_layout(device, descs, slotCount, &setLayout)) {
         free(descs); free(writes);
         return false;
     }
@@ -219,7 +219,7 @@ bool mg_layout_build(
     }
 
     mg_pipeline_signature sig;
-    if (!mg_signature_create(device, &setLayout, 1, pushConstantBytes, pushStages, &sig)) {
+    if (!mg_create_pipelayout(device, &setLayout, 1, pushConstantBytes, pushStages, &sig)) {
         mg_set_layout_destroy(device, &setLayout);
         free(descs); free(writes);
         return false;

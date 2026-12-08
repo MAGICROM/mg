@@ -392,7 +392,7 @@ void mg_swapchain_destroy(mg_swapchain* sc)
     }
 }
 //-----------------------------------------------------------------------------
-void mg_frames_init(mg_vulkan* v) {
+void mg_frames_create(mg_vulkan* v) {
     // 1. Allocation des 2 CommandBuffers d'un seul coup
     VkCommandBuffer cmds[MAX_FRAMES_IN_FLIGHT];
     VkCommandBufferAllocateInfo cmdAllocInfo = {
@@ -414,7 +414,6 @@ void mg_frames_init(mg_vulkan* v) {
     for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
         v->frames[i].commandBuffer = cmds[i];
         vkCreateSemaphore(v->device, &semInfo, NULL, &v->frames[i].imageAvailableSem);
-       
         vkCreateFence(v->device, &fenceInfo, NULL, &v->frames[i].inFlightFence);
         v->frames[i].pipeline_state = PIPELINE_NONE;
     }
@@ -424,7 +423,6 @@ void mg_frames_init(mg_vulkan* v) {
 void mg_frames_destroy(mg_vulkan* v) {
     for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
         if (v->frames[i].inFlightFence)     vkDestroyFence(v->device, v->frames[i].inFlightFence, NULL);
-       
         if (v->frames[i].imageAvailableSem) vkDestroySemaphore(v->device, v->frames[i].imageAvailableSem, NULL);
     }
     // Note : Les CommandBuffers sont automatiquement libérés lors de vkDestroyCommandPool
@@ -793,7 +791,7 @@ void mg_vulkan_startup(uint32_t w,uint32_t h)
     mg_vulkan* v = &Vvulkan_Static;
     mg_swapchain_create(v,&Vswapchain_Static,w,h);
     mg_init_imgui_vulkan(v, &Vswapchain_Static);
-    mg_frames_init(v);
+    mg_frames_create(v);
     mg_tv_init(v, Vswapchain_Static.swapchainFormat);
 }
 
@@ -832,7 +830,7 @@ void mg_tv_init(mg_vulkan* v, VkFormat swapchainFormat) {
     // 1. Initialisation des 4 tas mémoire GPU
     mg_heap_init(&v->vramBufferHeap, v->carte_graphique, v->device, 32 * 1024 * 1024, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     mg_heap_init_for_textures(&v->vramTextureHeap, v->carte_graphique, v->device, 64 * 1024 * 1024);
-    mg_heap_init_for_depth(&v->swapchainDepthHeap, v->carte_graphique, v->device, 32 * 1024 * 1024);
+    mg_heap_init_for_depth(&v->swapchainDepthHeap, v->carte_graphique, v->device, 128 * 1024 * 1024);
     mg_heap_init(&v->uploadHeap, v->carte_graphique, v->device, 16 * 1024 * 1024,
                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
 
@@ -1098,10 +1096,10 @@ VkShaderModule mg_shader_load(const char *path,shaderc_shader_kind kind) {
    
     mg_set_binding_desc set0Desc = { .binding = 0, .type = MG_SLOT_DYNAMIC_UBO, .stages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT };
     mg_set_binding_desc set1Desc = { .binding = 0, .type = MG_SLOT_TEXTURE_2D,  .stages = VK_SHADER_STAGE_FRAGMENT_BIT };
-    mg_set_layout_create(v->device, &set0Desc, 1, &v->sets[0]);
-    mg_set_layout_create(v->device, &set1Desc, 1, &v->sets[1]);
+    mg_create_set_layout(v->device, &set0Desc, 1, &v->sets[0]);
+    mg_create_set_layout(v->device, &set1Desc, 1, &v->sets[1]);
 
-    mg_signature_create(v->device, v->sets, 2, sizeof(mg_object_push_constants),
+    mg_create_pipelayout(v->device, v->sets, 2, sizeof(mg_object_push_constants),
                         VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, &v->sig3D);
 
     // Instancier Set 0 (lié à v->frameRing)
@@ -1171,7 +1169,7 @@ VkShaderModule mg_shader_load(const char *path,shaderc_shader_kind kind) {
 
     return true;
 }*/
-#define SHADOW_MAP_SIZE 2048
+#define SHADOW_MAP_SIZE 4096
 bool mg_init_3d_demo(mg_vulkan* v, mg_swapchain* sc) {
     
 
@@ -1224,12 +1222,11 @@ bool mg_init_3d_demo(mg_vulkan* v, mg_swapchain* sc) {
     // 1. SIGNATURE & LAYOUTS (En tout premier !)
     // =========================================================================
     mg_set_binding_desc set0Desc = { 
-        .binding = 0, 
-        .type = MG_SLOT_DYNAMIC_UBO, 
+        .binding = 0, .type = MG_SLOT_DYNAMIC_UBO, 
         .stages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT 
     };
     
-    mg_set_layout_create(v->device, &set0Desc, 1, &v->sets[0]);
+    mg_create_set_layout(v->device, &set0Desc, 1, &v->sets[0]);
 
     // Set 1 unifié à 3 textures PBR (BaseColor, Normal, ORM)
     mg_set_binding_desc set1Descs[3] = {
@@ -1238,18 +1235,16 @@ bool mg_init_3d_demo(mg_vulkan* v, mg_swapchain* sc) {
         { .binding = 2, .type = MG_SLOT_TEXTURE_2D, .stages = VK_SHADER_STAGE_FRAGMENT_BIT }
     };
 
-    mg_set_layout_create(v->device, set1Descs, 3, &v->sets[1]);
+    mg_create_set_layout(v->device, set1Descs, 3, &v->sets[1]);
 
     // Set 2 : Shadow Map (1 texture depth comparée)
         mg_set_binding_desc set2Desc = {
-            .binding = 0,
-            .type    = MG_SLOT_TEXTURE_2D,
-            .stages  = VK_SHADER_STAGE_FRAGMENT_BIT
-        };
+            .binding = 0, .type    = MG_SLOT_TEXTURE_2D, .stages  = VK_SHADER_STAGE_FRAGMENT_BIT
+    };
     
-    mg_set_layout_create(v->device, &set2Desc, 1, &v->sets[2]);
+    mg_create_set_layout(v->device, &set2Desc, 1, &v->sets[2]);
 
-    mg_signature_create(v->device, v->sets, 3, sizeof(mg_object_push_constants),
+    mg_create_pipelayout(v->device, v->sets, 3, sizeof(mg_object_push_constants),
                         VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, &v->sig3D);
 
     // Instancier Set 0 (Global UBO dynamique lié à v->frameRing)
@@ -1262,6 +1257,9 @@ bool mg_init_3d_demo(mg_vulkan* v, mg_swapchain* sc) {
     // =========================================================================
     // 2. PIPELINES (3D Opaque & Grille)
     // =========================================================================
+    
+    //PIPELINE DU MODELE
+
     char srcVert[8192], srcFrag[8192], err[1024];
     mg_load_shader_source("shaders/sponza.vert", srcVert, sizeof(srcVert));
     mg_load_shader_source("shaders/sponza.frag", srcFrag, sizeof(srcFrag));
@@ -1276,7 +1274,7 @@ bool mg_init_3d_demo(mg_vulkan* v, mg_swapchain* sc) {
     mg_pipeline_desc pipeDesc = {
         .preset = MG_PIPE_PRESET_3D_OPAQUE,
         .cullMode = VK_CULL_MODE_BACK_BIT,
-        .frontFace = VK_FRONT_FACE_CLOCKWISE,
+        .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE,
         .signature = &v->sig3D,
         .vertShader = vertMod,
         .fragShader = fragMod,
@@ -1285,7 +1283,8 @@ bool mg_init_3d_demo(mg_vulkan* v, mg_swapchain* sc) {
         .vertexBindings = &vBind,
         .vertexBindingCount = 1,
         .vertexAttributes = vAttrs,
-        .vertexAttributeCount = 3
+        .vertexAttributeCount = 3,
+        .shadowlike = false
     };
     v->pipe3D = mg_pipeline_create(v->device, &pipeDesc);
     pipeDesc.preset = MG_PIPE_PRESET_3D_ALPHA;
@@ -1294,7 +1293,8 @@ bool mg_init_3d_demo(mg_vulkan* v, mg_swapchain* sc) {
     vkDestroyShaderModule(v->device, vertMod, NULL);
     vkDestroyShaderModule(v->device, fragMod, NULL);
 
-    // Pipeline de la grille
+    //PIPELINE DE LA GRILLE
+
     VkShaderModule gridVertMod = mg_shader_load("shaders/grid.vert", shaderc_vertex_shader);
     VkShaderModule gridFragMod = mg_shader_load("shaders/grid.frag", shaderc_fragment_shader);
     
@@ -1315,6 +1315,8 @@ bool mg_init_3d_demo(mg_vulkan* v, mg_swapchain* sc) {
     vkDestroyShaderModule(v->device, gridVertMod, NULL);
     vkDestroyShaderModule(v->device, gridFragMod, NULL);
 
+    //PIPELINE DE LA SHADOW MAP
+
     mg_load_shader_source("shaders/shadow.vert", srcVert, sizeof(srcVert));
     VkShaderModule shadowVertMod = mg_compile_glsl_module(v->device, srcVert, shaderc_vertex_shader, err, sizeof(err));
     if (shadowVertMod == VK_NULL_HANDLE) printf("[SHADOW VERT ERR] %s\n", err);
@@ -1331,10 +1333,29 @@ bool mg_init_3d_demo(mg_vulkan* v, mg_swapchain* sc) {
         .vertexBindings = &vBind,
         .vertexBindingCount = 1,
         .vertexAttributes = vAttrs,
-        .vertexAttributeCount = 3
+        .vertexAttributeCount = 3,
+        .shadowlike = true
     };
     v->pipelines[PIPELINE_SHADOWMAP] = mg_pipeline_create(v->device, &shadowPipeDesc);
     vkDestroyShaderModule(v->device, shadowVertMod, NULL);
+
+    //PIPELINE DE LA SHADOW MAP ALPHA
+    mg_load_shader_source("shaders/shadow_alpha.vert", srcVert, sizeof(srcVert));
+    VkShaderModule shadowAlphaVert = mg_compile_glsl_module(v->device, srcVert, shaderc_vertex_shader, err, sizeof(err));
+
+    mg_load_shader_source("shaders/shadow_alpha.frag", srcFrag, sizeof(srcFrag));
+    VkShaderModule shadowAlphaFrag = mg_compile_glsl_module(v->device, srcFrag, shaderc_fragment_shader, err, sizeof(err));
+
+    mg_pipeline_desc shadowAlphaDesc = shadowPipeDesc;
+    shadowAlphaDesc.cullMode   = VK_CULL_MODE_NONE; // Les feuilles projettent une ombre des deux côtés
+    shadowAlphaDesc.shadowlike = true;
+    shadowAlphaDesc.vertShader = shadowAlphaVert;
+    shadowAlphaDesc.fragShader = shadowAlphaFrag;
+
+    v->pipelines[PIPELINE_SHADOWMAP_ALPHA] = mg_pipeline_create(v->device, &shadowAlphaDesc);
+
+    vkDestroyShaderModule(v->device, shadowAlphaVert, NULL);
+    vkDestroyShaderModule(v->device, shadowAlphaFrag, NULL);
 
     // =========================================================================
     // 3. HEAPS, GÉOMÉTRIES & TEXTURES
@@ -1365,6 +1386,7 @@ bool mg_init_3d_demo(mg_vulkan* v, mg_swapchain* sc) {
     // Upload des textures KTX de Sponza
     mg_scene_upload_textures(&v->sponzaTextureHeap, &v->uploadHeap, v->graphicsQueue, v->commandPool, &v->sponza, &v->sponzaTextures,&v->sponzaTexturesCount);
     printf("3. Upload Sponza OK\n");
+    
     // =========================================================================
     // 4. MATÉRIAUX (Maintenant que v->pipe3D et v->sig3D sont prêts)
     // =========================================================================
@@ -1478,10 +1500,6 @@ void mg_destroy_3d_demo(mg_vulkan* v) {
     v->sponzaCount = 0;
     }*/
     
-    VkImage             shadowImage;
-    VkImageView         shadowImageView;
-    VkSampler           shadowSampler;
-    
     // 2. Détruire le sampler, l'imageView et l'image du shadow map
     if (Vswapchain_Static.shadowSampler != VK_NULL_HANDLE)   vkDestroySampler(v->device, Vswapchain_Static.shadowSampler, NULL);
     if (Vswapchain_Static.shadowImageView != VK_NULL_HANDLE) vkDestroyImageView(v->device, Vswapchain_Static.shadowImageView, NULL);
@@ -1507,6 +1525,14 @@ void mg_destroy_3d_demo(mg_vulkan* v) {
         vkDestroyPipeline(v->device, v->pipelines[PIPELINE_SHADOWMAP], NULL);
         v->pipelines[PIPELINE_SHADOWMAP] = VK_NULL_HANDLE;
     }
+    
+    if (v->pipelines[PIPELINE_SHADOWMAP_ALPHA] != VK_NULL_HANDLE) {
+        vkDestroyPipeline(v->device, v->pipelines[PIPELINE_SHADOWMAP_ALPHA], NULL);
+        v->pipelines[PIPELINE_SHADOWMAP_ALPHA] = VK_NULL_HANDLE;
+    }
+
+    
+
 
     vkDestroyPipeline(v->device, v->pipelines[1], NULL);
 
@@ -1517,6 +1543,7 @@ void mg_destroy_3d_demo(mg_vulkan* v) {
 
     mg_set_layout_destroy(v->device, &v->sets[0]);
     mg_set_layout_destroy(v->device, &v->sets[1]);
+    mg_set_layout_destroy(v->device, &v->sets[2]);
 
     // 4. Détruire les ressources géométriques et textures (Buffers, Images, ImageViews)
     mg_mesh_destroy(v->device, &v->cubeMesh);
@@ -1636,6 +1663,12 @@ bool Test_gltf(void) {
 // ============================================================================
 void mg_gui_draw_shader_editor(mg_vulkan* v);
 
+extern float s_sunAzimuth;  // Rotation horizontale (radians)
+extern float s_sunElevation; // Hauteur du soleil (radians)
+extern float s_biasConstant;
+extern float s_biasSlope;
+extern float s_shaderBias;
+
 static inline void mg_drawshadowmap(VkCommandBuffer cmd,mg_vulkan* v,mg_object_push_constants objPC,uint32_t globalOffset)
 {
             // A. Barrière : passer shadowImage de UNDEFINED -> DEPTH_STENCIL_ATTACHMENT_OPTIMAL
@@ -1678,15 +1711,45 @@ static inline void mg_drawshadowmap(VkCommandBuffer cmd,mg_vulkan* v,mg_object_p
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->sig3D.pipelineLayout,
                                 0, 1, &v->globalSet3D, 1, &globalOffset);
 
+        
+        vkCmdSetDepthBias(cmd, s_biasConstant, 0.0f, s_biasSlope);
+        bool needAlphaSwitch = true;
+        int32_t last_matIdx = -2;
+
         for (uint32_t i = 0; i < v->sponza.partCount0; i++) {
-            memcpy(objPC.model, v->sponza.parts_opaque[i].model, sizeof(float) * 16);
+            const mg_scene_part* part = &v->sponza.parts_opaque[i];
+
+            if (part->isAlphaMasked) {
+                // 1. Bascule UNIQUE vers le pipeline avec fragment shader (discard)
+                if (needAlphaSwitch) {
+                    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->pipelines[PIPELINE_SHADOWMAP_ALPHA]);
+                    needAlphaSwitch = false;
+                }
+
+                // 2. Bind du Set 1 (texture uAlbedo) + seuil alphaCutoff dans objPC.params[3]
+                int32_t matIdx = part->materialIndex;
+                if (matIdx != last_matIdx) {
+                    VkDescriptorSet matSet = (matIdx >= 0 && (uint32_t)matIdx < v->sponzaMaterialCount)
+                        ? v->sponzaMaterials[matIdx].materialSet   // <-- Remplace '.set' par le nom exact de ton champ VkDescriptorSet
+                        : v->cubeMaterial.materialSet;
+
+                    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->sig3D.pipelineLayout,
+                                            1, 1, &matSet, 0, NULL);
+                    objPC.params[3] = 0.5f;
+                    last_matIdx = matIdx;
+                }
+            }
+
+            // 3. Push constants + Draw
+            memcpy(objPC.model, part->model, sizeof(float) * 16);
             vkCmdPushConstants(cmd, v->sig3D.pipelineLayout,
                             VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                             0, sizeof(ObjectPushConstants), &objPC);
+
             VkDeviceSize offset = 0;
-            vkCmdBindVertexBuffers(cmd, 0, 1, &v->sponza.parts_opaque[i].mesh.vertexBuffer.handle, &offset);
-            vkCmdBindIndexBuffer(cmd, v->sponza.parts_opaque[i].mesh.indexBuffer.handle, 0, VK_INDEX_TYPE_UINT32);
-            vkCmdDrawIndexed(cmd, v->sponza.parts_opaque[i].mesh.indexCount, 1, 0, 0, 0);
+            vkCmdBindVertexBuffers(cmd, 0, 1, &part->mesh.vertexBuffer.handle, &offset);
+            vkCmdBindIndexBuffer(cmd, part->mesh.indexBuffer.handle, 0, VK_INDEX_TYPE_UINT32);
+            vkCmdDrawIndexed(cmd, part->mesh.indexCount, 1, 0, 0, 0);
         }
 
         vkCmdEndRendering(cmd);
@@ -1704,6 +1767,8 @@ static inline void mg_drawshadowmap(VkCommandBuffer cmd,mg_vulkan* v,mg_object_p
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                             0, 0, NULL, 0, NULL, 1, &toShaderReadBarrier);
 }
+
+
 
 void mg_drawscene(VkCommandBuffer cmd,mg_vulkan* v,mg_render_pass_ctx* pass3D, mg_object_push_constants objPC)
 {
@@ -1807,6 +1872,34 @@ void mg_drawscene(VkCommandBuffer cmd,mg_vulkan* v,mg_render_pass_ctx* pass3D, m
                         
 }
 #include <math.h>
+static inline float mg_vec3_len(float in[3])
+{
+    return sqrtf(in[0] * in[0] + in[1] * in[1] + in[2] * in[2]);
+}
+
+static inline float mg_vec3_norm_len(float out[3],float in[3])
+{
+    float norm = sqrtf(in[0] * in[0] + in[1] * in[1] + in[2] * in[2]);
+    float mul = 1.0f / norm;
+    out[0] = in[0] * mul;
+    out[1] = in[1] * mul;
+    out[2] = in[2] * mul;
+    return norm;
+}
+
+static inline float mg_vec3_rot_xy(float out[3],float in[3], float a)
+{
+    float c = cosf(a), s = sinf(a);
+    float norm = sqrtf(in[0] * in[0] + in[1] * in[1] + in[2] * in[2]);
+    float mul = 1.0f / norm;
+    out[0] = in[0] * c + in[1] * s;
+    out[1] = in[0] * -s + in[1] * c;
+    out[2] = in[2];
+    return norm;
+}
+
+
+
 void mg_vulkan_next_frame(uint32_t win_width, uint32_t win_height) {
     mg_vulkan* v = &Vvulkan_Static;
     mg_swapchain* sc = &Vswapchain_Static;
@@ -1854,6 +1947,7 @@ void mg_vulkan_next_frame(uint32_t win_width, uint32_t win_height) {
     mg_tick();
     mg_gui_new_frame();
     mg_gui_draw_ui();
+    mg_gui_draw_ui2();
     mg_gui_draw_shader_editor(v);
 
     VkCommandBuffer cmd = frame->commandBuffer;
@@ -1942,7 +2036,7 @@ void mg_vulkan_next_frame(uint32_t win_width, uint32_t win_height) {
     */
 
     // 1. AVANT vkCmdBeginRendering : Couleur ET Profondeur en un seul appel !
-    VkImageMemoryBarrier2 barriers[2] = {
+    VkImageMemoryBarrier2 Color_and_depth_barriers[2] = {
         {
             .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
             .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
@@ -1970,7 +2064,7 @@ void mg_vulkan_next_frame(uint32_t win_width, uint32_t win_height) {
     VkDependencyInfo depToRender = {
         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
         .imageMemoryBarrierCount = 2,
-        .pImageMemoryBarriers = barriers
+        .pImageMemoryBarriers = Color_and_depth_barriers
     };
     vkCmdPipelineBarrier2(cmd, &depToRender);
 
@@ -1997,8 +2091,21 @@ void mg_vulkan_next_frame(uint32_t win_width, uint32_t win_height) {
     mg_global_frame_ubo* ubo = MG_RING_PUSH_UBO(&v->frameRing, mg_global_frame_ubo, &globalOffset);
     mg_object_push_constants objPC = { .color = { 1.0f, 1.0f, 1.0f, 1.0f } };
             
+    sn_Interface* itf = mg_get();
+    
     // 1. Vue depuis le soleil (ex: posé à 25m dans la direction du soleil, regardant l'origine)
-    float sunDir[3]   = { 0.35f, 0.90f, 0.25f };
+   
+
+    // Calcul du vecteur unité pointant VERS le soleil (convention de ton fragment shader)
+    float cosEl = cosf(s_sunElevation);
+    float sunDir[3] = {
+        cosEl * sinf(s_sunAzimuth),
+        sinf(s_sunElevation),
+        cosEl * cosf(s_sunAzimuth)
+    };
+
+    mg_vec3_rot_xy(sunDir,sunDir,itf->level_time * 0.002f);
+    mg_vec3_norm_len(sunDir,sunDir);
     float lightPos[3] = { sunDir[0] * 25.0f, sunDir[1] * 25.0f, sunDir[2] * 25.0f };
     float To[3]       = { 0.0f, 0.0f, 0.0f };
     float Up[3]       = { 0.0f, 1.0f, 0.0f };
@@ -2062,7 +2169,7 @@ void mg_vulkan_next_frame(uint32_t win_width, uint32_t win_height) {
         
         mg_mat4_mul(objPC.model, rotY, rotX);
 
-        sn_Interface* itf = mg_get();
+        
 
         ubo->lightCount = 4;
 
@@ -2135,19 +2242,23 @@ void mg_vulkan_next_frame(uint32_t win_width, uint32_t win_height) {
         
         mg_render_begin_pass(&pass3D, cmd, v->sig3D.pipelineLayout, v->globalSet3D, globalOffset);
         
+        //vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->pipelines[PIPELINE_ALPHA]);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->pipe3D);
         
         //mg_drawscene(cmd,v,&pass3D,objPC);
-        
+        int32_t last_matIdx = -2;
         for (uint32_t i = 0; i < v->sponza.partCount0; i++) {
             int32_t matIdx = v->sponza.parts_opaque[i].materialIndex;
 
             // 1. Binder la texture (set = 1) et récupérer la couleur de base du matériau
-            if (matIdx >= 0 && (uint32_t)matIdx < v->sponzaMaterialCount) {
-                mg_render_bind_material(&pass3D, &v->sponzaMaterials[matIdx], &objPC);
-            } else {
-                mg_render_bind_material(&pass3D, &v->cubeMaterial, &objPC);
-            }
+            if(matIdx != last_matIdx) {
+                if (matIdx >= 0 && (uint32_t)matIdx < v->sponzaMaterialCount) {
+                    mg_render_bind_material(&pass3D, &v->sponzaMaterials[matIdx], &objPC);
+                } else {
+                    mg_render_bind_material(&pass3D, &v->cubeMaterial, &objPC);
+                }
+                last_matIdx = matIdx;
+            }   
 
             // 2. Mettre à jour la matrice model et envoyer les Push Constants
             // Dans ta boucle for (uint32_t i = 0; i < v->sponza.partCount; i++)
@@ -2163,6 +2274,7 @@ void mg_vulkan_next_frame(uint32_t win_width, uint32_t win_height) {
                 }
                 objPC.params[0] = metallic;
                 objPC.params[1] = roughness;
+                objPC.params[3] = 0.5f;
 
                 // Position de la caméra en espace monde (pour les reflets spéculaires)
                 objPC.extra[0] = v->cam3D.pos[0];
@@ -2243,7 +2355,19 @@ void mg_vulkan_next_frame(uint32_t win_width, uint32_t win_height) {
         
         //mg_mesh_draw(cmd, &v->cubeMesh);
 
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->pipelines[1]);
+        // _ça c'est la grille
+
+        objPC.params[0] = 1.0f;
+        objPC.params[1] = 50.0f;
+        vkCmdPushConstants(
+                cmd,
+                v->sig3D.pipelineLayout,
+                VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                0,
+                sizeof(ObjectPushConstants),
+                &objPC
+            );
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->pipelines[PIPELINE_GRID]);
         vkCmdDraw(cmd, 6, 1, 0, 0);
 
         // --> Dessin des fenêtres ImGui !

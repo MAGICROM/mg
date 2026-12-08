@@ -118,9 +118,12 @@ VkPipeline mg_pipeline_create(VkDevice device, const mg_pipeline_desc* desc) {
         .depthClampEnable = VK_FALSE,
         .rasterizerDiscardEnable = VK_FALSE,
         .polygonMode = polygonMode,
-        .cullMode = desc->cullMode,
-        .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE,
-        .depthBiasEnable = VK_FALSE,
+        .cullMode = cullMode,           // <-- Utilise la variable calculée par le preset !
+        .frontFace = frontFace,         // <-- Utilise desc->frontFace au lieu de forcer CCW !
+        .depthBiasEnable = desc->shadowlike ? VK_TRUE : VK_FALSE,
+        .depthBiasConstantFactor = desc->shadowlike ? 1.25f : 0.0f,
+        .depthBiasSlopeFactor = desc->shadowlike ? 1.75f : 0.0f,
+        .depthBiasClamp = 0.0f,
         .lineWidth = 1.0f
     };
 

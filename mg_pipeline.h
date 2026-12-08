@@ -45,7 +45,7 @@ typedef struct {
     bool enableBlend;
     bool enableDepthTest;
     bool disableDepthWrite;                 // Utile pour les particules / objets 3D transparents
-
+    bool shadowlike;    
     // 5. Cache optionnel
     VkPipelineCache cache;
 } mg_pipeline_desc;

@@ -54,7 +54,7 @@ typedef struct {
 // --- API MODULAIRE (Nouvelle) ---
 
 // Crée un moule de DescriptorSet réutilisable
-bool mg_set_layout_create(
+bool mg_create_set_layout(
     VkDevice device,
     const mg_set_binding_desc* bindings,
     uint32_t bindingCount,
@@ -82,7 +82,7 @@ void mg_descriptor_update(
 );
 
 // Assemble plusieurs mg_set_layout + Push Constants en un VkPipelineLayout
-bool mg_signature_create(
+bool mg_create_pipelayout(
     VkDevice device,
     const mg_set_layout* setLayouts,
     uint32_t setCount,

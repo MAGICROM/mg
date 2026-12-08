@@ -143,6 +143,40 @@ void mg_gui_draw_shader_editor(mg_vulkan* v) {
 
     ImGui::End();
 }
+
+// Variables statiques (ou stockées directement dans ta structure sn_Interface / mg_vulkan)
+float s_sunAzimuth    = 0.6f;  // Rotation horizontale (radians)
+float s_sunElevation  = 0.85f; // Hauteur du soleil (radians)
+float s_biasConstant  = 1.25f;
+float s_biasSlope     = 1.75f;
+float s_shaderBias    = 0.00005f;
+
+void mg_gui_draw_ui2(void) {// À placer juste avant mp_mutex_unlock(&g_imgui_mtx); dans mg_gui_draw_ui() :
+    if (ImGui::Begin("Éclairage & Ombres")) {
+    
+    ImGui::Text("Direction du Soleil");
+    ImGui::SliderAngle("Azimut", &s_sunAzimuth, -180.0f, 180.0f);
+    ImGui::SliderAngle("Élévation", &s_sunElevation, -80.0, 80.0f);
+
+    
+    //ImGui::Text("Vecteur Unité : (%.3f, %.3f, %.3f)", sunDir[0], sunDir[1], sunDir[2]);
+
+    ImGui::Separator();
+    ImGui::Text("Shadow Map Bias");
+    ImGui::SliderFloat("Depth Bias Constant", &s_biasConstant, 0.0f, 5.0f, "%.2f");
+    ImGui::SliderFloat("Depth Bias Slope", &s_biasSlope, 0.0f, 5.0f, "%.2f");
+    ImGui::SliderFloat("Shader Bias (PCF)", &s_shaderBias, 0.0f, 0.002f, "%.6f");
+
+    if (ImGui::Button("Réinitialiser Bias")) {
+        s_biasConstant = 1.25f;
+        s_biasSlope    = 1.75f;
+        s_shaderBias   = 0.00005f;
+    }
+
+    ImGui::End();
+    }
+}
+
 void mg_gui_draw_ui(void) {
     if (!g_imgui_ready) return;
 

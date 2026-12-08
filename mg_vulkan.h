@@ -47,7 +47,8 @@ enum {
     PIPELINE_TV,
     PIPELINE_GRID,
     PIPELINE_ALPHA,
-    PIPELINE_SHADOWMAP
+    PIPELINE_SHADOWMAP,
+    PIPELINE_SHADOWMAP_ALPHA
 };
 
 typedef struct {
@@ -185,7 +186,7 @@ bool mg_vram_create_buffer(mg_vulkan* v, const void* data, VkDeviceSize size,
 bool mg_vram_create_texture(mg_vulkan* v, const void* rgbaPixels, uint32_t width, uint32_t height,
                             VkImage* outImage, VkImageView* outView);
 
-void mg_frames_init(mg_vulkan* v);
+void mg_frames_create(mg_vulkan* v);
 void mg_frames_destroy(mg_vulkan* v);
 
 

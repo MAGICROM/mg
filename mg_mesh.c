@@ -116,6 +116,9 @@ void mg_mesh_destroy(VkDevice device, mg_mesh* mesh) {
 // MATHÉMATIQUES 3D (Vulkan Clip Space : X[-1,1], Y[-1,1] inversé, Z[0,1])
 // ============================================================================
 
+
+
+
 void mg_mat4_identity(float out[16]) {
     memset(out, 0, 16 * sizeof(float));
     out[0] = out[5] = out[10] = out[15] = 1.0f;
@@ -1045,6 +1048,30 @@ void mg_scene_free_materials_data(mg_loaded_scene* scene) {
     }
 }
 
+#include <stdlib.h>
+
+int mg_compare_part_by_material(const void* a, const void* b) {
+    const mg_scene_part* partA = (const mg_scene_part*)a;
+    const mg_scene_part* partB = (const mg_scene_part*)b;
+
+    // 1. D'abord séparer les Opaques purs (0) des Alpha-Masked (1)
+    if (partA->isAlphaMasked != partB->isAlphaMasked) {
+        return (partA->isAlphaMasked > partB->isAlphaMasked) - 
+               (partA->isAlphaMasked < partB->isAlphaMasked);
+    }
+
+    // 2. Ensuite regrouper par materialIndex à l'intérieur de chaque groupe
+    return (partA->materialIndex > partB->materialIndex) - 
+           (partA->materialIndex < partB->materialIndex);
+}
+
+// À appeler une fois à la fin de ton chargement :
+void mg_parts_materials_sort(mg_scene_part** parts, uint32_t count) {
+    if (count > 1) {
+        qsort((*parts), count, sizeof(mg_scene_part), mg_compare_part_by_material);
+    }
+}
+
 bool mg_scene_load(mg_gpu_heap* bufferHeap, const char* path, mg_loaded_scene* outScene) {
     if (!bufferHeap || !path || !outScene) return false;
     memset(outScene, 0, sizeof(mg_loaded_scene));
@@ -1264,13 +1291,14 @@ bool mg_scene_load(mg_gpu_heap* bufferHeap, const char* path, mg_loaded_scene* o
                 indices[i] = (uint32_t)cgltf_accessor_read_index(prim->indices, i);
             }
 
-            if (node->mesh->primitives->material)
+            if (prim->material)
             {
-                if (!node->mesh->primitives->material->has_transmission) {
+                if (!prim->material->has_transmission) {
 
                     if (mg_mesh_create(bufferHeap, verts, vCount, indices, iCount, &parts_opaque[outScene->partCount0].mesh)) {
                     memcpy(parts_opaque[outScene->partCount0].model, worldMat, sizeof(float) * 16);
                     parts_opaque[outScene->partCount0].materialIndex = prim->material ? (int32_t)(prim->material - data->materials) : -1;
+                    parts_opaque[outScene->partCount0].isAlphaMasked = (prim->material->alpha_mode == cgltf_alpha_mode_mask);
                     outScene->partCount0++;
                     }
                 }
@@ -1279,7 +1307,8 @@ bool mg_scene_load(mg_gpu_heap* bufferHeap, const char* path, mg_loaded_scene* o
                     if (mg_mesh_create(bufferHeap, verts, vCount, indices, iCount, &parts_transparent[outScene->partCount1].mesh)) {
                     memcpy(parts_transparent[outScene->partCount1].model, worldMat, sizeof(float) * 16);
                     parts_transparent[outScene->partCount1].materialIndex = prim->material ? (int32_t)(prim->material - data->materials) : -1;
-                    outScene->partCount1++;
+                    parts_transparent[outScene->partCount1].isAlphaMasked = (prim->material->alpha_mode == cgltf_alpha_mode_mask);
+                     outScene->partCount1++;
                     }
                 }
             }
@@ -1290,8 +1319,12 @@ bool mg_scene_load(mg_gpu_heap* bufferHeap, const char* path, mg_loaded_scene* o
     }
 
     cgltf_free(data);
+    
     outScene->parts_opaque = parts_opaque;
     outScene->parts_transparent = parts_transparent;
+
+    mg_parts_materials_sort(&outScene->parts_opaque,outScene->partCount0);
+    mg_parts_materials_sort(&outScene->parts_transparent,outScene->partCount1);
    
     return (outScene->partCount0 > 0);
 }
@@ -1395,4 +1428,6 @@ bool mg_texture_create_1x1(
     vkCreateSampler(textureHeap->device, &samplerInfo, NULL, &outTex->sampler);
     return true;
 }
+
+
 

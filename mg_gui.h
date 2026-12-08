@@ -36,6 +36,7 @@ void mg_gui_shutdown_vulkan(void);
 // --- COMMUN (main.c ou boucle principale) ---
 void mg_gui_new_frame(void);
 void mg_gui_draw_ui(void);
+void mg_gui_draw_ui2(void);
 
 #ifdef __cplusplus
 }
