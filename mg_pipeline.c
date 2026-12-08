@@ -1,7 +1,7 @@
 #include "mg_pipeline.h"
 
 VkPipeline mg_pipeline_create(VkDevice device, const mg_pipeline_desc* desc) {
-    if (!desc || !desc->vertShader || !desc->fragShader) {
+    if (!desc) {
         return VK_NULL_HANDLE;
     }
 
@@ -69,6 +69,7 @@ VkPipeline mg_pipeline_create(VkDevice device, const mg_pipeline_desc* desc) {
             break;
     }
 
+    int stagecount=0;
     // 1. Shader Stages
     VkPipelineShaderStageCreateInfo stages[2] = {
         {
@@ -84,7 +85,10 @@ VkPipeline mg_pipeline_create(VkDevice device, const mg_pipeline_desc* desc) {
             .pName = "main"
         }
     };
-
+    
+    if(desc->vertShader)stagecount++;
+    if(desc->fragShader)stagecount++;
+    
     // 2. Vertex Input
     VkPipelineVertexInputStateCreateInfo vertexInput = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
@@ -178,7 +182,7 @@ VkPipeline mg_pipeline_create(VkDevice device, const mg_pipeline_desc* desc) {
     VkGraphicsPipelineCreateInfo pipelineInfo = {
         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
         .pNext = &renderingInfo,
-        .stageCount = 2,
+        .stageCount = stagecount,
         .pStages = stages,
         .pVertexInputState = &vertexInput,
         .pInputAssemblyState = &inputAssembly,

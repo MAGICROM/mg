@@ -43,6 +43,13 @@ typedef struct {
     plState pipeline_state;
 } mg_frame_data;
 
+enum {
+    PIPELINE_TV,
+    PIPELINE_GRID,
+    PIPELINE_ALPHA,
+    PIPELINE_SHADOWMAP
+};
+
 typedef struct {
     VkInstance          instance;
     VkSurfaceKHR        surface;
@@ -100,12 +107,16 @@ typedef struct {
     mg_mesh                 cubeMesh;
     mg_pipeline_signature   sig3D;
     VkPipeline              pipe3D;
-    VkDescriptorSet         globalSet3D;
-    mg_material             cubeMaterial;
-
-    mg_pga_camera           cam3D;
     
-    mg_set_layout           sets[2];
+    
+    
+    
+    mg_set_layout           sets[16];
+    VkDescriptorSet         globalSet3D;
+    VkDescriptorSet         shadowSet;
+
+    mg_material             cubeMaterial;
+    mg_pga_camera           cam3D;
 
     mg_loaded_scene sponza;
     
@@ -122,6 +133,10 @@ typedef struct {
     uint32_t            imageCount;
     VkImage             *swapchainImages;
     VkImageView         *swapchainImageViews;
+    
+    VkImage             shadowImage;
+    VkImageView         shadowImageView;
+    VkSampler           shadowSampler;
     
     VkFormat            depthFormat;
     VkImage             depthImage;

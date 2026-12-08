@@ -1171,8 +1171,53 @@ VkShaderModule mg_shader_load(const char *path,shaderc_shader_kind kind) {
 
     return true;
 }*/
-
+#define SHADOW_MAP_SIZE 2048
 bool mg_init_3d_demo(mg_vulkan* v, mg_swapchain* sc) {
+    
+
+            // 1. VkImage Depth 2048x2048 (écrite par la shadow pass, lue par le fragment shader)
+            VkImageCreateInfo shadowImgInfo = {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                .imageType = VK_IMAGE_TYPE_2D,
+                .format = VK_FORMAT_D32_SFLOAT,
+                .extent = { SHADOW_MAP_SIZE, SHADOW_MAP_SIZE, 1 },
+                .mipLevels = 1,
+                .arrayLayers = 1,
+                .samples = VK_SAMPLE_COUNT_1_BIT,
+                .tiling = VK_IMAGE_TILING_OPTIMAL,
+                .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED
+            };
+            vkCreateImage(v->device, &shadowImgInfo, NULL, &sc->shadowImage);
+            mg_heap_bind_image(&v->swapchainDepthHeap, sc->shadowImage, NULL);
+
+            // 2. VkImageView (Aspect Depth uniquement)
+            VkImageViewCreateInfo shadowViewInfo = {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                .image = sc->shadowImage,
+                .viewType = VK_IMAGE_VIEW_TYPE_2D,
+                .format = VK_FORMAT_D32_SFLOAT,
+                .subresourceRange = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1 }
+            };
+            vkCreateImageView(v->device, &shadowViewInfo, NULL, &sc->shadowImageView);
+
+            // 3. VkSampler avec comparaison matérielle PCF (pour sampler2DShadow)
+            VkSamplerCreateInfo shadowSamplerInfo = {
+                .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+                .magFilter = VK_FILTER_LINEAR,
+                .minFilter = VK_FILTER_LINEAR,
+                .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+                .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+                .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+                .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+                .borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE,
+                .compareEnable = VK_TRUE,
+                .compareOp = VK_COMPARE_OP_LESS_OR_EQUAL,
+                .minLod = 0.0f,
+                .maxLod = 1.0f
+            };
+            vkCreateSampler(v->device, &shadowSamplerInfo, NULL, &sc->shadowSampler);
+
     mg_pga_camera_init(&v->cam3D, 0.0f, 0.5f, 2.5f);
 
     // =========================================================================
@@ -1184,6 +1229,8 @@ bool mg_init_3d_demo(mg_vulkan* v, mg_swapchain* sc) {
         .stages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT 
     };
     
+    mg_set_layout_create(v->device, &set0Desc, 1, &v->sets[0]);
+
     // Set 1 unifié à 3 textures PBR (BaseColor, Normal, ORM)
     mg_set_binding_desc set1Descs[3] = {
         { .binding = 0, .type = MG_SLOT_TEXTURE_2D, .stages = VK_SHADER_STAGE_FRAGMENT_BIT },
@@ -1191,15 +1238,26 @@ bool mg_init_3d_demo(mg_vulkan* v, mg_swapchain* sc) {
         { .binding = 2, .type = MG_SLOT_TEXTURE_2D, .stages = VK_SHADER_STAGE_FRAGMENT_BIT }
     };
 
-    mg_set_layout_create(v->device, &set0Desc, 1, &v->sets[0]);
     mg_set_layout_create(v->device, set1Descs, 3, &v->sets[1]);
 
-    mg_signature_create(v->device, v->sets, 2, sizeof(mg_object_push_constants),
+    // Set 2 : Shadow Map (1 texture depth comparée)
+        mg_set_binding_desc set2Desc = {
+            .binding = 0,
+            .type    = MG_SLOT_TEXTURE_2D,
+            .stages  = VK_SHADER_STAGE_FRAGMENT_BIT
+        };
+    
+    mg_set_layout_create(v->device, &set2Desc, 1, &v->sets[2]);
+
+    mg_signature_create(v->device, v->sets, 3, sizeof(mg_object_push_constants),
                         VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, &v->sig3D);
 
     // Instancier Set 0 (Global UBO dynamique lié à v->frameRing)
     mg_binding_write globalWrite = { .binding = 0, .type = MG_SLOT_DYNAMIC_UBO, .range = sizeof(mg_global_frame_ubo) };
     v->globalSet3D = mg_descriptor_create(v->device, v->descriptorPool, &v->frameRing, v->sets, &globalWrite, 1);
+    // Instancier Set 0 (Global UBO dynamique lié à v->frameRing)
+    mg_binding_write shadowWrite  = { .binding = 0, .type = MG_SLOT_TEXTURE_2D, .imageView = sc->shadowImageView, .sampler = sc->shadowSampler };
+    v->shadowSet = mg_descriptor_create(v->device, v->descriptorPool, &v->frameRing, &v->sets[2], &shadowWrite, 1);
 
     // =========================================================================
     // 2. PIPELINES (3D Opaque & Grille)
@@ -1231,7 +1289,7 @@ bool mg_init_3d_demo(mg_vulkan* v, mg_swapchain* sc) {
     };
     v->pipe3D = mg_pipeline_create(v->device, &pipeDesc);
     pipeDesc.preset = MG_PIPE_PRESET_3D_ALPHA;
-    v->pipelines[2] = mg_pipeline_create(v->device, &pipeDesc);
+    v->pipelines[PIPELINE_ALPHA] = mg_pipeline_create(v->device, &pipeDesc);
 
     vkDestroyShaderModule(v->device, vertMod, NULL);
     vkDestroyShaderModule(v->device, fragMod, NULL);
@@ -1253,9 +1311,30 @@ bool mg_init_3d_demo(mg_vulkan* v, mg_swapchain* sc) {
         .vertexAttributes = NULL,
         .vertexAttributeCount = 0
     };
-    v->pipelines[1] = mg_pipeline_create(v->device, &gridDesc);
+    v->pipelines[PIPELINE_GRID] = mg_pipeline_create(v->device, &gridDesc);
     vkDestroyShaderModule(v->device, gridVertMod, NULL);
     vkDestroyShaderModule(v->device, gridFragMod, NULL);
+
+    mg_load_shader_source("shaders/shadow.vert", srcVert, sizeof(srcVert));
+    VkShaderModule shadowVertMod = mg_compile_glsl_module(v->device, srcVert, shaderc_vertex_shader, err, sizeof(err));
+    if (shadowVertMod == VK_NULL_HANDLE) printf("[SHADOW VERT ERR] %s\n", err);
+
+    mg_pipeline_desc shadowPipeDesc = {
+        .preset = MG_PIPE_PRESET_3D_OPAQUE,
+        .cullMode = VK_CULL_MODE_FRONT_BIT, // Élimine le shadow acne sur les surfaces éclairées
+        .frontFace = VK_FRONT_FACE_CLOCKWISE,
+        .signature = &v->sig3D,
+        .vertShader = shadowVertMod,
+        .fragShader = VK_NULL_HANDLE,      // Depth-only pass : aucun fragment shader nécessaire !
+        .colorFormat = VK_FORMAT_UNDEFINED, // 0 color attachment en Dynamic Rendering
+        .depthFormat = VK_FORMAT_D32_SFLOAT,
+        .vertexBindings = &vBind,
+        .vertexBindingCount = 1,
+        .vertexAttributes = vAttrs,
+        .vertexAttributeCount = 3
+    };
+    v->pipelines[PIPELINE_SHADOWMAP] = mg_pipeline_create(v->device, &shadowPipeDesc);
+    vkDestroyShaderModule(v->device, shadowVertMod, NULL);
 
     // =========================================================================
     // 3. HEAPS, GÉOMÉTRIES & TEXTURES
@@ -1399,15 +1478,34 @@ void mg_destroy_3d_demo(mg_vulkan* v) {
     v->sponzaCount = 0;
     }*/
     
+    VkImage             shadowImage;
+    VkImageView         shadowImageView;
+    VkSampler           shadowSampler;
+    
+    // 2. Détruire le sampler, l'imageView et l'image du shadow map
+    if (Vswapchain_Static.shadowSampler != VK_NULL_HANDLE)   vkDestroySampler(v->device, Vswapchain_Static.shadowSampler, NULL);
+    if (Vswapchain_Static.shadowImageView != VK_NULL_HANDLE) vkDestroyImageView(v->device, Vswapchain_Static.shadowImageView, NULL);
+    if (Vswapchain_Static.shadowImage != VK_NULL_HANDLE)     vkDestroyImage(v->device, Vswapchain_Static.shadowImage, NULL);
+    
     // 2. Détruire le Pipeline 3D
     if (v->pipe3D != VK_NULL_HANDLE) {
         vkDestroyPipeline(v->device, v->pipe3D, NULL);
         v->pipe3D = VK_NULL_HANDLE;
     }
     
-    if (v->pipelines[1] != VK_NULL_HANDLE) {
-        vkDestroyPipeline(v->device, v->pipelines[1], NULL);
-        v->pipelines[1] = VK_NULL_HANDLE;
+    if (v->pipelines[PIPELINE_GRID] != VK_NULL_HANDLE) {
+        vkDestroyPipeline(v->device, v->pipelines[PIPELINE_GRID], NULL);
+        v->pipelines[PIPELINE_GRID] = VK_NULL_HANDLE;
+    }
+    
+    if (v->pipelines[PIPELINE_ALPHA] != VK_NULL_HANDLE) {
+        vkDestroyPipeline(v->device, v->pipelines[PIPELINE_ALPHA], NULL);
+        v->pipelines[PIPELINE_ALPHA] = VK_NULL_HANDLE;
+    }
+
+    if (v->pipelines[PIPELINE_SHADOWMAP] != VK_NULL_HANDLE) {
+        vkDestroyPipeline(v->device, v->pipelines[PIPELINE_SHADOWMAP], NULL);
+        v->pipelines[PIPELINE_SHADOWMAP] = VK_NULL_HANDLE;
     }
 
     vkDestroyPipeline(v->device, v->pipelines[1], NULL);
@@ -1538,6 +1636,176 @@ bool Test_gltf(void) {
 // ============================================================================
 void mg_gui_draw_shader_editor(mg_vulkan* v);
 
+static inline void mg_drawshadowmap(VkCommandBuffer cmd,mg_vulkan* v,mg_object_push_constants objPC,uint32_t globalOffset)
+{
+            // A. Barrière : passer shadowImage de UNDEFINED -> DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+        VkImageMemoryBarrier toDepthBarrier = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+            .newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            .srcAccessMask = 0,
+            .dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+            .image = Vswapchain_Static.shadowImage,
+            .subresourceRange = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1 }
+        };
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT,
+                            0, 0, NULL, 0, NULL, 1, &toDepthBarrier);
+
+        // B. Ouvrir le Dynamic Rendering Depth-Only (2048x2048)
+        VkRenderingAttachmentInfo shadowDepthAtt = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = Vswapchain_Static.shadowImageView,
+            .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+            .clearValue.depthStencil = { 1.0f, 0 }
+        };
+        VkRenderingInfo shadowRenderInfo = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+            .renderArea = { {0, 0}, { SHADOW_MAP_SIZE, SHADOW_MAP_SIZE } },
+            .layerCount = 1,
+            .pDepthAttachment = &shadowDepthAtt
+        };
+        vkCmdBeginRendering(cmd, &shadowRenderInfo);
+
+        VkViewport shadowVp = { 0.0f, 0.0f, (float)SHADOW_MAP_SIZE, (float)SHADOW_MAP_SIZE, 0.0f, 1.0f };
+        VkRect2D shadowScissor = { {0, 0}, { SHADOW_MAP_SIZE, SHADOW_MAP_SIZE } };
+        vkCmdSetViewport(cmd, 0, 1, &shadowVp);
+        vkCmdSetScissor(cmd, 0, 1, &shadowScissor);
+
+        // C. Dessiner uniquement les primitives opaques dans la Shadow Map
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->pipelines[PIPELINE_SHADOWMAP]);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->sig3D.pipelineLayout,
+                                0, 1, &v->globalSet3D, 1, &globalOffset);
+
+        for (uint32_t i = 0; i < v->sponza.partCount0; i++) {
+            memcpy(objPC.model, v->sponza.parts_opaque[i].model, sizeof(float) * 16);
+            vkCmdPushConstants(cmd, v->sig3D.pipelineLayout,
+                            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                            0, sizeof(ObjectPushConstants), &objPC);
+            VkDeviceSize offset = 0;
+            vkCmdBindVertexBuffers(cmd, 0, 1, &v->sponza.parts_opaque[i].mesh.vertexBuffer.handle, &offset);
+            vkCmdBindIndexBuffer(cmd, v->sponza.parts_opaque[i].mesh.indexBuffer.handle, 0, VK_INDEX_TYPE_UINT32);
+            vkCmdDrawIndexed(cmd, v->sponza.parts_opaque[i].mesh.indexCount, 1, 0, 0, 0);
+        }
+
+        vkCmdEndRendering(cmd);
+
+        // D. Barrière : passer shadowImage en SHADER_READ_ONLY_OPTIMAL pour la passe principale
+        VkImageMemoryBarrier toShaderReadBarrier = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .oldLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            .srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+            .image = Vswapchain_Static.shadowImage,
+            .subresourceRange = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1 }
+        };
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                            0, 0, NULL, 0, NULL, 1, &toShaderReadBarrier);
+}
+
+void mg_drawscene(VkCommandBuffer cmd,mg_vulkan* v,mg_render_pass_ctx* pass3D, mg_object_push_constants objPC)
+{
+        
+        for (uint32_t i = 0; i < v->sponza.partCount0; i++) {
+            int32_t matIdx = v->sponza.parts_opaque[i].materialIndex;
+
+            // 1. Binder la texture (set = 1) et récupérer la couleur de base du matériau
+            if (matIdx >= 0 && (uint32_t)matIdx < v->sponzaMaterialCount) {
+                mg_render_bind_material(pass3D, &v->sponzaMaterials[matIdx], &objPC);
+            } else {
+                mg_render_bind_material(pass3D, &v->cubeMaterial, &objPC);
+            }
+
+            // 2. Mettre à jour la matrice model et envoyer les Push Constants
+            // Dans ta boucle for (uint32_t i = 0; i < v->sponza.partCount; i++)
+                // Dans ta boucle for (uint32_t i = 0; i < v->sponza.partCount; i++)
+                memcpy(objPC.model, v->sponza.parts_opaque[i].model, sizeof(float) * 16);
+
+                // Récupérer les facteurs PBR du matériau glTF (avec fallback 1.0f / 0.0f)
+                float metallic  = 1.0f;
+                float roughness = 1.0f;
+                if (matIdx >= 0 && (uint32_t)matIdx < v->sponzaMaterialCount) {
+                    metallic  = v->sponza.materials[matIdx].metallicFactor;
+                    roughness = v->sponza.materials[matIdx].roughnessFactor;
+                }
+                objPC.params[0] = metallic;
+                objPC.params[1] = roughness;
+
+                // Position de la caméra en espace monde (pour les reflets spéculaires)
+                objPC.extra[0] = v->cam3D.pos[0];
+                objPC.extra[1] = v->cam3D.pos[1];
+                objPC.extra[2] = v->cam3D.pos[2];
+                objPC.extra[3] = 1.0f;
+
+            vkCmdPushConstants(
+                cmd,
+                v->sig3D.pipelineLayout,
+                VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                0,
+                sizeof(ObjectPushConstants),
+                &objPC
+            );
+
+            // 3. Dessiner la primitive
+            VkDeviceSize offset = 0;
+            vkCmdBindVertexBuffers(cmd, 0, 1, &v->sponza.parts_opaque[i].mesh.vertexBuffer.handle, &offset);
+            vkCmdBindIndexBuffer(cmd, v->sponza.parts_opaque[i].mesh.indexBuffer.handle, 0, VK_INDEX_TYPE_UINT32);
+            vkCmdDrawIndexed(cmd, v->sponza.parts_opaque[i].mesh.indexCount, 1, 0, 0, 0);
+        }
+
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->pipelines[2]);
+        
+        for (uint32_t i = 0; i < v->sponza.partCount1; i++) {
+            int32_t matIdx = v->sponza.parts_transparent[i].materialIndex;
+
+            // 1. Binder la texture (set = 1) et récupérer la couleur de base du matériau
+            if (matIdx >= 0 && (uint32_t)matIdx < v->sponzaMaterialCount) {
+                mg_render_bind_material(pass3D, &v->sponzaMaterials[matIdx], &objPC);
+            } else {
+                mg_render_bind_material(pass3D, &v->cubeMaterial, &objPC);
+            }
+
+            // 2. Mettre à jour la matrice model et envoyer les Push Constants
+            // Dans ta boucle for (uint32_t i = 0; i < v->sponza.partCount; i++)
+                // Dans ta boucle for (uint32_t i = 0; i < v->sponza.partCount; i++)
+                memcpy(objPC.model, v->sponza.parts_transparent[i].model, sizeof(float) * 16);
+
+                // Récupérer les facteurs PBR du matériau glTF (avec fallback 1.0f / 0.0f)
+                float metallic  = 1.0f;
+                float roughness = 1.0f;
+                if (matIdx >= 0 && (uint32_t)matIdx < v->sponzaMaterialCount) {
+                    metallic  = v->sponza.materials[matIdx].metallicFactor;
+                    roughness = v->sponza.materials[matIdx].roughnessFactor;
+                }
+                objPC.params[0] = metallic;
+                objPC.params[1] = roughness;
+                objPC.params[2] = v->sponza.materials[matIdx].transmissionFactor;
+
+                // Position de la caméra en espace monde (pour les reflets spéculaires)
+                objPC.extra[0] = v->cam3D.pos[0];
+                objPC.extra[1] = v->cam3D.pos[1];
+                objPC.extra[2] = v->cam3D.pos[2];
+                objPC.extra[3] = 1.0f;
+
+            vkCmdPushConstants(
+                cmd,
+                v->sig3D.pipelineLayout,
+                VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                0,
+                sizeof(ObjectPushConstants),
+                &objPC
+            );
+
+            // 3. Dessiner la primitive
+            VkDeviceSize offset = 0;
+            vkCmdBindVertexBuffers(cmd, 0, 1, &v->sponza.parts_transparent[i].mesh.vertexBuffer.handle, &offset);
+            vkCmdBindIndexBuffer(cmd, v->sponza.parts_transparent[i].mesh.indexBuffer.handle, 0, VK_INDEX_TYPE_UINT32);
+            vkCmdDrawIndexed(cmd, v->sponza.parts_transparent[i].mesh.indexCount, 1, 0, 0, 0);
+        }
+                        
+}
 #include <math.h>
 void mg_vulkan_next_frame(uint32_t win_width, uint32_t win_height) {
     mg_vulkan* v = &Vvulkan_Static;
@@ -1724,86 +1992,104 @@ void mg_vulkan_next_frame(uint32_t win_width, uint32_t win_height) {
         .pColorAttachments = &colorAttachment,
         .pDepthAttachment = &depthAttachment
     };
-       vkCmdBeginRendering(cmd, &renderingInfo);
     
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->pipelines[0]);
-            frame->pipeline_state = PIPELINE_USED;
+    uint32_t globalOffset = 0;
+    mg_global_frame_ubo* ubo = MG_RING_PUSH_UBO(&v->frameRing, mg_global_frame_ubo, &globalOffset);
+    mg_object_push_constants objPC = { .color = { 1.0f, 1.0f, 1.0f, 1.0f } };
+            
+    // 1. Vue depuis le soleil (ex: posé à 25m dans la direction du soleil, regardant l'origine)
+    float sunDir[3]   = { 0.35f, 0.90f, 0.25f };
+    float lightPos[3] = { sunDir[0] * 25.0f, sunDir[1] * 25.0f, sunDir[2] * 25.0f };
+    float To[3]       = { 0.0f, 0.0f, 0.0f };
+    float Up[3]       = { 0.0f, 1.0f, 0.0f };
 
-            VkViewport viewport = { 0.0f, 0.0f, (float)sc->swapchainExtent.width, (float)sc->swapchainExtent.height, 0.0f, 1.0f };
-            VkRect2D scissor = { {0, 0}, sc->swapchainExtent };
-            vkCmdSetViewport(cmd, 0, 1, &viewport);
-            vkCmdSetScissor(cmd, 0, 1, &scissor);
+    float lightView[16];
+    mg_mat4_look_at(lightView, lightPos, To, Up);
 
-            mg_layout_bind(cmd, &v->tvLayout, NULL);
+    float lightProj[16];
+    mg_mat4_ortho_vulkan(lightProj, -20.0f, 20.0f, -20.0f, 20.0f, 1.0f, 60.0f);
+    mg_mat4_mul(ubo->lightSpaceMatrix, lightProj, lightView);
+       
 
-            // Calcul du ratio 4:3 (ou 16:10) centré pour que l'écran 8-bits ne soit pas déformé
-            float winAspect = (float)sc->swapchainExtent.width / (float)sc->swapchainExtent.height;
-            float tvAspect  = (float)TV_WIDTH / (float)TV_HEIGHT; // 1.6f (320/200)
-            QuadPushConstants pc = { .pos = { 0.0f, 0.0f }, .scale = { 1.0f, 1.0f } };
-            if (winAspect > tvAspect) {
-                pc.scale[0] = tvAspect / winAspect; // Bandes noires à gauche/droite (Pillarbox)
-            } else {
-                pc.scale[1] = winAspect / tvAspect; // Bandes noires en haut/bas (Letterbox)
-            }
+    mg_drawshadowmap(cmd,v,objPC,globalOffset);
+    
+    vkCmdBeginRendering(cmd, &renderingInfo);
 
-            vkCmdPushConstants(cmd, v->tvLayout.pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), &pc);
-            vkCmdDraw(cmd, 6, 1, 0, 0);
-  
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->sig3D.pipelineLayout,
+                        2, 1, &v->shadowSet, 0, NULL);
+    
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->pipelines[0]);
+        frame->pipeline_state = PIPELINE_USED;
 
+        VkViewport viewport = { 0.0f, 0.0f, (float)sc->swapchainExtent.width, (float)sc->swapchainExtent.height, 0.0f, 1.0f };
+        VkRect2D scissor = { {0, 0}, sc->swapchainExtent };
+        vkCmdSetViewport(cmd, 0, 1, &viewport);
+        vkCmdSetScissor(cmd, 0, 1, &scissor);
 
-            // Allouer le UBO global de la frame dans le Ring Buffer
-            uint32_t globalOffset = 0;
-            mg_global_frame_ubo* ubo = MG_RING_PUSH_UBO(&v->frameRing, mg_global_frame_ubo, &globalOffset);
+        mg_layout_bind(cmd, &v->tvLayout, NULL);
 
-            float aspect = (float)sc->swapchainExtent.width / (float)sc->swapchainExtent.height;
-            mg_mat4_perspective_vk(ubo->proj, 1.0472f, aspect, 0.1f, 100.0f); // FOV 60°
-            float eye[3] = { 0.0f, 0.6f, 2.4f }, center[3] = { 0.0f, 0.0f, 0.0f }, vup[3] = { 0.0f, 1.0f, 0.0f };
-            mg_mat4_look_at(ubo->view, eye, center, vup);
+        // Calcul du ratio 4:3 (ou 16:10) centré pour que l'écran 8-bits ne soit pas déformé
+        float winAspect = (float)sc->swapchainExtent.width / (float)sc->swapchainExtent.height;
+        float tvAspect  = (float)TV_WIDTH / (float)TV_HEIGHT; // 1.6f (320/200)
+        QuadPushConstants pc = { .pos = { 0.0f, 0.0f }, .scale = { 1.0f, 1.0f } };
+        if (winAspect > tvAspect) {
+            pc.scale[0] = tvAspect / winAspect; // Bandes noires à gauche/droite (Pillarbox)
+        } else {
+            pc.scale[1] = winAspect / tvAspect; // Bandes noires en haut/bas (Letterbox)
+        }
 
-            // Animation de rotation du cube
-            static float angle = 0.0f;
-            angle += 0.015f;
-            float rotY[16], rotX[16];
-            mg_mat4_rotate_y(rotY, angle);
-            mg_mat4_rotate_x(rotX, angle * 0.6f);
-
-            mg_object_push_constants objPC = { .color = { 1.0f, 1.0f, 1.0f, 1.0f } };
-            mg_mat4_mul(objPC.model, rotY, rotX);
-
-            sn_Interface* itf = mg_get();
-
-            ubo->lightCount = 4;
-
-            // Exemple : 4 torches chaudes autour de la scène (adapte les coordonnées selon l'échelle de ta scène)
-            float flicker1 = 1.0f + 0.12f * sinf(itf->level_time * 7.3f);
-            float flicker2 = 1.0f + 0.12f * cosf(itf->level_time * 6.1f);
-
-            // Lumière 0 : Torche orange chaude
-            ubo->lights[0] = (mg_PointLight){ { -4.5f, 2.0f, -2.0f, 18.0f }, { 1.0f, 0.55f, 0.15f, 18.0f * flicker1 } };
-            // Lumière 1 : Torche ambrée
-            ubo->lights[1] = (mg_PointLight){ {  4.5f, 2.0f, -2.0f, 18.0f }, { 1.0f, 0.60f, 0.20f, 18.0f * flicker2 } };
-            // Lumière 2 : Lumière froide bleutée (contraste studio / clair de lune)
-            ubo->lights[2] = (mg_PointLight){ { -4.5f, 2.0f,  2.0f, 18.0f }, { 0.35f, 0.65f, 1.0f, 14.0f } };
-            // Lumière 3 : Torche chaude opposée
-            ubo->lights[3] = (mg_PointLight){ {  4.5f, 2.0f,  2.0f, 18.0f }, { 1.0f, 0.50f, 0.15f, 18.0f * flicker1 } };
+        vkCmdPushConstants(cmd, v->tvLayout.pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), &pc);
+        vkCmdDraw(cmd, 6, 1, 0, 0);
 
 
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->sig3D.pipelineLayout,
+                    2, 1, &v->shadowSet, 0, NULL);
+        // Allouer le UBO global de la frame dans le Ring Buffer
+        
 
+        float aspect = (float)sc->swapchainExtent.width / (float)sc->swapchainExtent.height;
+        mg_mat4_perspective_vk(ubo->proj, 1.0472f, aspect, 0.1f, 100.0f); // FOV 60°
+        float eye[3] = { 0.0f, 0.6f, 2.4f }, center[3] = { 0.0f, 0.0f, 0.0f }, vup[3] = { 0.0f, 1.0f, 0.0f };
+        mg_mat4_look_at(ubo->view, eye, center, vup);
 
+        // Animation de rotation du cube
+        static float angle = 0.0f;
+        angle += 0.015f;
+        float rotY[16], rotX[16];
+        mg_mat4_rotate_y(rotY, angle);
+        mg_mat4_rotate_x(rotX, angle * 0.6f);
 
+        
+        mg_mat4_mul(objPC.model, rotY, rotX);
 
+        sn_Interface* itf = mg_get();
 
-            float fwd = 0.0f, right = 0.0f, up = 0.0f;
-            if (itf->Keys[17].pressed) fwd   += 1.0f;
-            if (itf->Keys[31].pressed) fwd   -= 1.0f;
-            if (itf->Keys[32].pressed) right += 1.0f;
-            if (itf->Keys[30].pressed) right -= 1.0f;
-            if (itf->Keys[46].pressed) up    += 1.0f;
-            if (itf->Keys[18].pressed) up    -= 1.0f;
+        ubo->lightCount = 4;
 
-            mg_pga_camera_update(&v->cam3D, fwd, right, up, -itf->delta_smoothX , -itf->delta_smoothY , itf->delta_time);
-            itf->delta_directX = itf->delta_directY = 0.0f;
-            mg_pga_camera_get_view(&v->cam3D, ubo->view);
+        // Exemple : 4 torches chaudes autour de la scène (adapte les coordonnées selon l'échelle de ta scène)
+        float flicker1 = 1.0f + 0.12f * sinf(itf->level_time * 7.3f);
+        float flicker2 = 1.0f + 0.12f * cosf(itf->level_time * 6.1f);
+
+        // Lumière 0 : Torche orange chaude
+        ubo->lights[0] = (mg_PointLight){ { -4.5f, 2.0f, -2.0f, 18.0f }, { 1.0f, 0.55f, 0.15f, 18.0f * flicker1 } };
+        // Lumière 1 : Torche ambrée
+        ubo->lights[1] = (mg_PointLight){ {  4.5f, 2.0f, -2.0f, 18.0f }, { 1.0f, 0.60f, 0.20f, 18.0f * flicker2 } };
+        // Lumière 2 : Lumière froide bleutée (contraste studio / clair de lune)
+        ubo->lights[2] = (mg_PointLight){ { -4.5f, 2.0f,  2.0f, 18.0f }, { 0.35f, 0.65f, 1.0f, 14.0f } };
+        // Lumière 3 : Torche chaude opposée
+        ubo->lights[3] = (mg_PointLight){ {  4.5f, 2.0f,  2.0f, 18.0f }, { 1.0f, 0.50f, 0.15f, 18.0f * flicker1 } };
+
+        float fwd = 0.0f, right = 0.0f, up = 0.0f;
+        if (itf->Keys[17].pressed) fwd   += 1.0f;
+        if (itf->Keys[31].pressed) fwd   -= 1.0f;
+        if (itf->Keys[32].pressed) right += 1.0f;
+        if (itf->Keys[30].pressed) right -= 1.0f;
+        if (itf->Keys[46].pressed) up    += 1.0f;
+        if (itf->Keys[18].pressed) up    -= 1.0f;
+
+        mg_pga_camera_update(&v->cam3D, fwd, right, up, -itf->delta_smoothX , -itf->delta_smoothY , itf->delta_time);
+        itf->delta_directX = itf->delta_directY = 0.0f;
+        mg_pga_camera_get_view(&v->cam3D, ubo->view);
 
             /*sn_Interface* itf = mg_get();
 
@@ -1845,10 +2131,14 @@ void mg_vulkan_next_frame(uint32_t win_width, uint32_t win_height) {
             vkCmdBindIndexBuffer(cmd, v->sponza.parts[i].mesh.indexBuffer.handle, 0, VK_INDEX_TYPE_UINT32);
             vkCmdDrawIndexed(cmd, v->sponza.parts[i].mesh.indexCount, 1, 0, 0, 0);
         }*/
-       mg_render_pass_ctx pass3D;
+        mg_render_pass_ctx pass3D;
+        
         mg_render_begin_pass(&pass3D, cmd, v->sig3D.pipelineLayout, v->globalSet3D, globalOffset);
+        
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->pipe3D);
-
+        
+        //mg_drawscene(cmd,v,&pass3D,objPC);
+        
         for (uint32_t i = 0; i < v->sponza.partCount0; i++) {
             int32_t matIdx = v->sponza.parts_opaque[i].materialIndex;
 
@@ -1896,7 +2186,7 @@ void mg_vulkan_next_frame(uint32_t win_width, uint32_t win_height) {
             vkCmdDrawIndexed(cmd, v->sponza.parts_opaque[i].mesh.indexCount, 1, 0, 0, 0);
         }
 
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->pipelines[2]);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->pipelines[PIPELINE_ALPHA]);
         
         for (uint32_t i = 0; i < v->sponza.partCount1; i++) {
             int32_t matIdx = v->sponza.parts_transparent[i].materialIndex;

@@ -118,6 +118,7 @@ void mg_mat4_rotate_y(float out[16], float angleRad);
 void mg_mat4_rotate_x(float out[16], float angleRad);
 void mg_mat4_perspective_vk(float out[16], float fovYRad, float aspect, float nearZ, float farZ);
 void mg_mat4_look_at(float out[16], const float eye[3], const float center[3], const float up[3]);
+void mg_mat4_ortho_vulkan(float out[16], float left, float right, float bottom, float top, float zNear, float zFar);
 bool mg_texture_create_1x1(
     mg_gpu_heap* textureHeap,
     mg_gpu_heap* uploadHeap,

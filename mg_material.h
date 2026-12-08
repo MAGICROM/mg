@@ -25,6 +25,7 @@ typedef struct {
     int lightCount;          // Nombres de lumières
     float _pad[3];           // Padding obligatoire pour aligner lights[] sur 16 octets (std140)
     mg_PointLight lights[4];    // Des lumières
+    float lightSpaceMatrix[16];
 } mg_global_frame_ubo;
 
 // 2. PUSH CONSTANTS UNIVERSELLES D'UN OBJET / DRAW CALL (128 octets - garanti par Vulkan)

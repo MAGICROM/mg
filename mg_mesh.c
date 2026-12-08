@@ -164,6 +164,17 @@ void mg_mat4_perspective_vk(float out[16], float fovYRad, float aspect, float ne
     out[14] = (nearZ * farZ) / (nearZ - farZ);
 }
 
+void mg_mat4_ortho_vulkan(float out[16], float left, float right, float bottom, float top, float zNear, float zFar) {
+    memset(out, 0, sizeof(float) * 16);
+    out[0]  =  2.0f / (right - left);
+    out[5]  = -2.0f / (top - bottom); // Y inversé pour Vulkan NDC
+    out[10] =  1.0f / (zNear - zFar); // Z mappé sur [0, 1] (main droite, regard vers -Z)
+    out[12] = -(right + left) / (right - left);
+    out[13] =  (top + bottom) / (top - bottom);
+    out[14] =  zNear / (zNear - zFar);
+    out[15] =  1.0f;
+}
+
 void mg_mat4_look_at(float out[16], const float eye[3], const float center[3], const float up[3]) {
     float fx = center[0] - eye[0], fy = center[1] - eye[1], fz = center[2] - eye[2];
     float fl = sqrtf(fx*fx + fy*fy + fz*fz);
