@@ -202,30 +202,32 @@ static bool mg_is_depth_format(VkFormat format) {
 bool mg_texture_create(mg_gpu_heap* heap, const mg_texture_desc* desc, mg_texture* outTex) {
     if (!heap || !desc || !outTex || desc->width == 0 || desc->height == 0) return false;
 
-    printf("[HEAP ALLOC] handle=%p | size=%llu Mo\n", (void*)heap->memory, heap->capacity / (1024*1024));
-    outTex->image = VK_NULL_HANDLE;
-    outTex->view = VK_NULL_HANDLE;
-    outTex->sampler = VK_NULL_HANDLE;
-    outTex->heapOffset = 0;
-    outTex->width = desc->width;
-    outTex->height = desc->height;
-    outTex->format = desc->format;
+    uint32_t depth     = (desc->depth > 0) ? desc->depth : 1;
+    uint32_t mipLevels = (desc->mipLevels > 0) ? desc->mipLevels : 1;
+    bool     is3D      = (depth > 1);
+
+    memset(outTex, 0, sizeof(*outTex));
+    outTex->width         = desc->width;
+    outTex->height        = desc->height;
+    outTex->depth         = depth;
+    outTex->mipLevels     = mipLevels;
+    outTex->format        = desc->format;
     outTex->currentLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    outTex->aspectMask = mg_is_depth_format(desc->format)
+    outTex->aspectMask    = mg_is_depth_format(desc->format)
         ? VK_IMAGE_ASPECT_DEPTH_BIT
         : VK_IMAGE_ASPECT_COLOR_BIT;
 
     VkImageCreateInfo imgInfo = {
-        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-        .imageType = VK_IMAGE_TYPE_2D,
-        .format = desc->format,
-        .extent = { desc->width, desc->height, 1 },
-        .mipLevels = 1,
-        .arrayLayers = 1,
-        .samples = VK_SAMPLE_COUNT_1_BIT,
-        .tiling = VK_IMAGE_TILING_OPTIMAL,
-        .usage = desc->usage,
-        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .sType         = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .imageType     = is3D ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D,
+        .format        = desc->format,
+        .extent        = { desc->width, desc->height, depth },
+        .mipLevels     = mipLevels,
+        .arrayLayers   = 1,
+        .samples       = VK_SAMPLE_COUNT_1_BIT,
+        .tiling        = VK_IMAGE_TILING_OPTIMAL,
+        .usage         = desc->usage,
+        .sharingMode   = VK_SHARING_MODE_EXCLUSIVE,
         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED
     };
 
@@ -239,16 +241,16 @@ bool mg_texture_create(mg_gpu_heap* heap, const mg_texture_desc* desc, mg_textur
     }
 
     VkImageViewCreateInfo viewInfo = {
-        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-        .image = outTex->image,
-        .viewType = VK_IMAGE_VIEW_TYPE_2D,
-        .format = desc->format,
+        .sType    = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+        .image    = outTex->image,
+        .viewType = is3D ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D,
+        .format   = desc->format,
         .subresourceRange = {
-            .aspectMask = outTex->aspectMask,
-            .baseMipLevel = 0,
-            .levelCount = 1,
+            .aspectMask     = outTex->aspectMask,
+            .baseMipLevel   = 0,
+            .levelCount     = mipLevels,
             .baseArrayLayer = 0,
-            .layerCount = 1
+            .layerCount     = 1
         }
     };
 
@@ -257,20 +259,32 @@ bool mg_texture_create(mg_gpu_heap* heap, const mg_texture_desc* desc, mg_textur
         return false;
     }
 
+    // Créer les vues individuelles par niveau de mipmap si mipLevels > 1 (pour imageStore en Compute)
+    if (mipLevels > 1 && mipLevels <= 12) {
+        for (uint32_t m = 0; m < mipLevels; m++) {
+            viewInfo.subresourceRange.baseMipLevel = m;
+            viewInfo.subresourceRange.levelCount   = 1;
+            vkCreateImageView(heap->device, &viewInfo, NULL, &outTex->mipViews[m]);
+        }
+    }
+
     if (desc->createSampler) {
         VkFilter filter = desc->filter ? desc->filter : VK_FILTER_NEAREST;
         VkSamplerAddressMode addr = desc->addressMode ? desc->addressMode : VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
 
         VkSamplerCreateInfo sampInfo = {
-            .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
-            .magFilter = filter,
-            .minFilter = filter,
-            .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+            .sType        = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+            .magFilter    = filter,
+            .minFilter    = filter,
+            // Indispensable pour le Cone Tracing : interpolation linéaire entre les mipmaps 3D !
+            .mipmapMode   = (mipLevels > 1) ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST,
             .addressModeU = addr,
             .addressModeV = addr,
             .addressModeW = addr,
+            .minLod       = 0.0f,
+            .maxLod       = (float)mipLevels,
             .maxAnisotropy = 1.0f,
-            .borderColor = VK_BORDER_COLOR_INT_OPAQUE_BLACK
+            .borderColor  = VK_BORDER_COLOR_INT_OPAQUE_BLACK
         };
 
         if (vkCreateSampler(heap->device, &sampInfo, NULL, &outTex->sampler) != VK_SUCCESS) {
@@ -282,11 +296,18 @@ bool mg_texture_create(mg_gpu_heap* heap, const mg_texture_desc* desc, mg_textur
     return true;
 }
 
+
 void mg_texture_destroy(VkDevice device, mg_texture* tex) {
     if (!tex) return;
     if (tex->sampler != VK_NULL_HANDLE) {
         vkDestroySampler(device, tex->sampler, NULL);
         tex->sampler = VK_NULL_HANDLE;
+    }
+    for (uint32_t m = 0; m < 12; m++) {
+        if (tex->mipViews[m] != VK_NULL_HANDLE) {
+            vkDestroyImageView(device, tex->mipViews[m], NULL);
+            tex->mipViews[m] = VK_NULL_HANDLE;
+        }
     }
     if (tex->view != VK_NULL_HANDLE) {
         vkDestroyImageView(device, tex->view, NULL);

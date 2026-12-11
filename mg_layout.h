@@ -11,9 +11,10 @@ extern "C" {
 
 // Types de ressources supportées dans un Set
 typedef enum {
-    MG_SLOT_DYNAMIC_UBO,    // Uniform Buffer alloué chaque frame dans mg_frame_ring
-    MG_SLOT_TEXTURE_2D,     // Combined Image Sampler (Texture + Sampler)
-    MG_SLOT_STORAGE_BUFFER  // SSBO (Compute shaders, tableaux d'instances, lumières...)
+    MG_SLOT_DYNAMIC_UBO,
+    MG_SLOT_STORAGE_BUFFER,
+    MG_SLOT_TEXTURE_2D,
+    MG_SLOT_STORAGE_IMAGE // <-- Ajoute cette ligne
 } mg_slot_type;
 
 // 1. DESCRIPTION DU MOULE (Structure d'un Set, sans ressources liées)

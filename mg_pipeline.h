@@ -51,7 +51,7 @@ typedef struct {
 } mg_pipeline_desc;
 
 // Crée un VkPipeline graphique complet en 1 appel (avec ou sans preset)
-VkPipeline mg_pipeline_create(VkDevice device, const mg_pipeline_desc* desc);
+VkPipeline mg_pipeline_create(VkDevice device, const mg_pipeline_desc* desc, VkPipelineLayout rawPipelineLayout);
 
 // Crée un VkPipeline Compute en 1 appel
 VkPipeline mg_compute_pipeline_create(

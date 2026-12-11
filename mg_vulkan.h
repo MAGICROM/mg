@@ -1,19 +1,5 @@
 // mg_vulkan.h
-
-#ifdef _WIN32
-    #define WIN32_LEAN_AND_MEAN
-    #include <windows.h>
-    #define VK_USE_PLATFORM_WIN32_KHR
-#elif defined(__linux__)
-    #define VK_USE_PLATFORM_WAYLAND_KHR
-#endif
-
 #include <vulkan/vulkan.h>
-#include <stdbool.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 #include "mg_gpu_heap.h"
 #include "mg_layout.h"
 #include "mg_pipeline.h"
@@ -48,7 +34,10 @@ enum {
     PIPELINE_GRID,
     PIPELINE_ALPHA,
     PIPELINE_SHADOWMAP,
-    PIPELINE_SHADOWMAP_ALPHA
+    PIPELINE_SHADOWMAP_ALPHA,
+    PIPELINE_MIPMAP_VOXEL,
+    PIPELINE_COMPUTE_VOXEL,
+    PIPELINE_VOXELIZE,
 };
 
 typedef struct {
@@ -107,22 +96,35 @@ typedef struct {
     mg_texture              depthTex;
     mg_mesh                 cubeMesh;
     mg_pipeline_signature   sig3D;
+    mg_pipeline_signature   sigVoxelize;
     VkPipeline              pipe3D;
     
-    
-    
-    
+    VkPipelineLayout        voxelGraphicPipeLayout;
+    VkPipelineLayout        voxelComputePipeLayout;
+
+    VkDescriptorSetLayout   voxelComputeSetLayout;
+    VkDescriptorSetLayout   voxelGraphicSetLayout;
+    VkDescriptorSetLayout   voxelizeSetLayouts[3];
+        
     mg_set_layout           sets[16];
     VkDescriptorSet         globalSet3D;
-    VkDescriptorSet         shadowSet;
+    VkDescriptorSet         shadowSets[2];
+    VkDescriptorSet         voxelizeWriteSet;
+    VkDescriptorSet         voxelBounceSet[2];
+    VkDescriptorSet         voxelMipSets[2][7];
 
     mg_material             cubeMaterial;
     mg_pga_camera           cam3D;
 
+    mg_texture              voxelDirectLight;
+    mg_texture              voxelAlbedo; 
+    mg_texture              voxelNormal;
+    mg_texture              voxelRadiance[2];
     mg_loaded_scene sponza;
     
     mg_scene_part*  sponzaParts;
     uint32_t        sponzaCount;
+    uint32_t        FrameCounter;
 
 } mg_vulkan;
 

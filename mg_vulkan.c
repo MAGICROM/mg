@@ -1,8 +1,24 @@
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef _WIN32
+    #define WIN32_LEAN_AND_MEAN
+    #include <windows.h>
+    #define VK_USE_PLATFORM_WIN32_KHR
+#elif defined(__linux__)
+    #define VK_USE_PLATFORM_WAYLAND_KHR
+#endif
+
 #include "mg_vulkan.h"
 #include "mg_gui.h"
 #include "mg_interface.h"
 #include "mg_frame_ring.h"
 #include "mg_ram.h"
+#include "mg_voxel3d.h"
 
 // ============================================================================
 // 0. CLASSES STATIQUES 
@@ -27,23 +43,18 @@ mg_swapchain* mg_get_swapchain(void) {
 static void mg_init_imgui_vulkan(mg_vulkan* v, mg_swapchain* sc)
 {
     VkDescriptorPoolSize poolSizes[] = {
-    {
-        .type            = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
-        .descriptorCount = 16 // Pour globalSet3D et d'éventuels autres UBOs dynamiques
-    },
-    {
-        .type            = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-        .descriptorCount = 512 // Largement assez pour Sponza (~30 matériaux × 3 textures = 90)
-    }
-    };
+    { .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, .descriptorCount = 16 },
+    { .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 512 },
+    { .type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,         .descriptorCount = 100 },
+    { .type = VK_DESCRIPTOR_TYPE_SAMPLER,               .descriptorCount = 32 } // <-- À ajouter
+};
 
-    VkDescriptorPoolCreateInfo poolInfo = {
-        .sType         = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-        .flags         = 0, // Mets VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT uniquement si tu libères des sets individuellement
-        .maxSets       = 256,
-        .poolSizeCount = 2,
-        .pPoolSizes    = poolSizes
-    };
+VkDescriptorPoolCreateInfo poolInfo = {
+    .sType         = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+    .maxSets       = 256,
+    .poolSizeCount = 4, // <-- Passer de 3 à 4
+    .pPoolSizes    = poolSizes
+};
 
     if (vkCreateDescriptorPool(v->device, &poolInfo, NULL, &v->descriptorPool) != VK_SUCCESS) {
         fprintf(stderr, "Echec creation DescriptorPool PRINCIPAL\n");
@@ -51,8 +62,9 @@ static void mg_init_imgui_vulkan(mg_vulkan* v, mg_swapchain* sc)
     }
 
     // 1. Création d'un DescriptorPool large pour ImGui
-    VkDescriptorPoolSize pool_sizes[] = {
+    VkDescriptorPoolSize pool_sizes2[] = {
         { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 100 }
+        
     };
 
     VkDescriptorPoolCreateInfo pool_info = {
@@ -60,7 +72,7 @@ static void mg_init_imgui_vulkan(mg_vulkan* v, mg_swapchain* sc)
         .flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
         .maxSets = 100,
         .poolSizeCount = 1,
-        .pPoolSizes = pool_sizes
+        .pPoolSizes = pool_sizes2
     };
 
     if (vkCreateDescriptorPool(v->device, &pool_info, NULL, &v->imguiPool) != VK_SUCCESS) {
@@ -229,6 +241,10 @@ static void mg_vulkan_device_and_pool(mg_vulkan* v)
 
     const char *deviceExtensions[] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
 
+    VkPhysicalDeviceFeatures enabledFeatures;
+    VkPhysicalDeviceFeatures supportedFeatures;
+    vkGetPhysicalDeviceFeatures(v->carte_graphique, &supportedFeatures);
+    
     VkDeviceCreateInfo deviceInfo = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
         .pNext = &features13,
@@ -237,7 +253,26 @@ static void mg_vulkan_device_and_pool(mg_vulkan* v)
         .enabledExtensionCount = 1,
         .ppEnabledExtensionNames = deviceExtensions
     };
+    
+    if (supportedFeatures.fragmentStoresAndAtomics) {
+        enabledFeatures.fragmentStoresAndAtomics = VK_TRUE;
+        deviceInfo.pEnabledFeatures = &enabledFeatures;
+    }
+   
 
+    if (supportedFeatures.fragmentStoresAndAtomics) {
+        VkPhysicalDeviceFeatures enabledFeatures = {
+            .fragmentStoresAndAtomics = VK_TRUE,
+            // ... vos autres features existantes
+        };
+
+        VkDeviceCreateInfo deviceCreateInfo = {
+            .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+            .pEnabledFeatures = &enabledFeatures,
+            // ...
+        };
+    }
+    
     if (vkCreateDevice(v->carte_graphique, &deviceInfo, nullptr, &v->device) != VK_SUCCESS) {
         fprintf(stderr, "Echec creation VkDevice\n");
         exit(1);
@@ -829,7 +864,7 @@ void mg_tv_init(mg_vulkan* v, VkFormat swapchainFormat) {
     
     // 1. Initialisation des 4 tas mémoire GPU
     mg_heap_init(&v->vramBufferHeap, v->carte_graphique, v->device, 32 * 1024 * 1024, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    mg_heap_init_for_textures(&v->vramTextureHeap, v->carte_graphique, v->device, 64 * 1024 * 1024);
+    mg_heap_init_for_textures(&v->vramTextureHeap, v->carte_graphique, v->device, 256ULL * 1024ULL * 1024ULL);
     mg_heap_init_for_depth(&v->swapchainDepthHeap, v->carte_graphique, v->device, 128 * 1024 * 1024);
     mg_heap_init(&v->uploadHeap, v->carte_graphique, v->device, 16 * 1024 * 1024,
                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
@@ -898,7 +933,7 @@ void mg_tv_init(mg_vulkan* v, VkFormat swapchainFormat) {
         .depthFormat = VK_FORMAT_D32_SFLOAT,
         .enableBlend = true
     };
-    v->pipelines[0] = mg_pipeline_create(v->device, &pipeDesc);
+    v->pipelines[0] = mg_pipeline_create(v->device, &pipeDesc ,VK_NULL_HANDLE);
 
     vkDestroyShaderModule(v->device, fragMod, NULL);
     vkDestroyShaderModule(v->device, vertMod, NULL);
@@ -1170,6 +1205,7 @@ VkShaderModule mg_shader_load(const char *path,shaderc_shader_kind kind) {
     return true;
 }*/
 #define SHADOW_MAP_SIZE 4096
+void mg_init_voxel_descriptors(mg_vulkan* v);
 bool mg_init_3d_demo(mg_vulkan* v, mg_swapchain* sc) {
     
 
@@ -1238,11 +1274,12 @@ bool mg_init_3d_demo(mg_vulkan* v, mg_swapchain* sc) {
     mg_create_set_layout(v->device, set1Descs, 3, &v->sets[1]);
 
     // Set 2 : Shadow Map (1 texture depth comparée)
-        mg_set_binding_desc set2Desc = {
-            .binding = 0, .type    = MG_SLOT_TEXTURE_2D, .stages  = VK_SHADER_STAGE_FRAGMENT_BIT
+        mg_set_binding_desc set2Descs[2] = {
+            { .binding = 0, .type    = MG_SLOT_TEXTURE_2D, .stages  = VK_SHADER_STAGE_FRAGMENT_BIT },
+            { .binding = 1, .type    = MG_SLOT_TEXTURE_2D, .stages  = VK_SHADER_STAGE_FRAGMENT_BIT }
     };
     
-    mg_create_set_layout(v->device, &set2Desc, 1, &v->sets[2]);
+    mg_create_set_layout(v->device, set2Descs, 2, &v->sets[2]);
 
     mg_create_pipelayout(v->device, v->sets, 3, sizeof(mg_object_push_constants),
                         VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, &v->sig3D);
@@ -1251,16 +1288,14 @@ bool mg_init_3d_demo(mg_vulkan* v, mg_swapchain* sc) {
     mg_binding_write globalWrite = { .binding = 0, .type = MG_SLOT_DYNAMIC_UBO, .range = sizeof(mg_global_frame_ubo) };
     v->globalSet3D = mg_descriptor_create(v->device, v->descriptorPool, &v->frameRing, v->sets, &globalWrite, 1);
     // Instancier Set 0 (Global UBO dynamique lié à v->frameRing)
-    mg_binding_write shadowWrite  = { .binding = 0, .type = MG_SLOT_TEXTURE_2D, .imageView = sc->shadowImageView, .sampler = sc->shadowSampler };
-    v->shadowSet = mg_descriptor_create(v->device, v->descriptorPool, &v->frameRing, &v->sets[2], &shadowWrite, 1);
-
+    
     // =========================================================================
     // 2. PIPELINES (3D Opaque & Grille)
     // =========================================================================
     
     //PIPELINE DU MODELE
 
-    char srcVert[8192], srcFrag[8192], err[1024];
+    char srcVert[32768], srcFrag[32768], err[1024];
     mg_load_shader_source("shaders/sponza.vert", srcVert, sizeof(srcVert));
     mg_load_shader_source("shaders/sponza.frag", srcFrag, sizeof(srcFrag));
 
@@ -1286,9 +1321,9 @@ bool mg_init_3d_demo(mg_vulkan* v, mg_swapchain* sc) {
         .vertexAttributeCount = 3,
         .shadowlike = false
     };
-    v->pipe3D = mg_pipeline_create(v->device, &pipeDesc);
+    v->pipe3D = mg_pipeline_create(v->device, &pipeDesc,VK_NULL_HANDLE);
     pipeDesc.preset = MG_PIPE_PRESET_3D_ALPHA;
-    v->pipelines[PIPELINE_ALPHA] = mg_pipeline_create(v->device, &pipeDesc);
+    v->pipelines[PIPELINE_ALPHA] = mg_pipeline_create(v->device, &pipeDesc,VK_NULL_HANDLE);
 
     vkDestroyShaderModule(v->device, vertMod, NULL);
     vkDestroyShaderModule(v->device, fragMod, NULL);
@@ -1311,7 +1346,7 @@ bool mg_init_3d_demo(mg_vulkan* v, mg_swapchain* sc) {
         .vertexAttributes = NULL,
         .vertexAttributeCount = 0
     };
-    v->pipelines[PIPELINE_GRID] = mg_pipeline_create(v->device, &gridDesc);
+    v->pipelines[PIPELINE_GRID] = mg_pipeline_create(v->device, &gridDesc,VK_NULL_HANDLE);
     vkDestroyShaderModule(v->device, gridVertMod, NULL);
     vkDestroyShaderModule(v->device, gridFragMod, NULL);
 
@@ -1336,7 +1371,7 @@ bool mg_init_3d_demo(mg_vulkan* v, mg_swapchain* sc) {
         .vertexAttributeCount = 3,
         .shadowlike = true
     };
-    v->pipelines[PIPELINE_SHADOWMAP] = mg_pipeline_create(v->device, &shadowPipeDesc);
+    v->pipelines[PIPELINE_SHADOWMAP] = mg_pipeline_create(v->device, &shadowPipeDesc,VK_NULL_HANDLE);
     vkDestroyShaderModule(v->device, shadowVertMod, NULL);
 
     //PIPELINE DE LA SHADOW MAP ALPHA
@@ -1347,15 +1382,230 @@ bool mg_init_3d_demo(mg_vulkan* v, mg_swapchain* sc) {
     VkShaderModule shadowAlphaFrag = mg_compile_glsl_module(v->device, srcFrag, shaderc_fragment_shader, err, sizeof(err));
 
     mg_pipeline_desc shadowAlphaDesc = shadowPipeDesc;
-    shadowAlphaDesc.cullMode   = VK_CULL_MODE_NONE; // Les feuilles projettent une ombre des deux côtés
-    shadowAlphaDesc.shadowlike = true;
-    shadowAlphaDesc.vertShader = shadowAlphaVert;
-    shadowAlphaDesc.fragShader = shadowAlphaFrag;
+        shadowAlphaDesc.cullMode   = VK_CULL_MODE_NONE; // Les feuilles projettent une ombre des deux côtés
+        shadowAlphaDesc.shadowlike = true;
+        shadowAlphaDesc.vertShader = shadowAlphaVert;
+        shadowAlphaDesc.fragShader = shadowAlphaFrag;
 
-    v->pipelines[PIPELINE_SHADOWMAP_ALPHA] = mg_pipeline_create(v->device, &shadowAlphaDesc);
+    v->pipelines[PIPELINE_SHADOWMAP_ALPHA] = mg_pipeline_create(v->device, &shadowAlphaDesc,VK_NULL_HANDLE);
 
     vkDestroyShaderModule(v->device, shadowAlphaVert, NULL);
     vkDestroyShaderModule(v->device, shadowAlphaFrag, NULL);
+
+    //PIPELINE DU COMPUTE SHADER 1
+
+    VkDescriptorSetLayoutBinding computeBindings[5] = {
+    // 0: voxelAlbedo (ou srcMip)
+    { .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,         .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+    // 1: voxelNormal (ou dstMip)
+    { .binding = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,         .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+    // 2: voxelDirectLight
+    { .binding = 2, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,         .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+    // 3: voxelRadianceOut
+    { .binding = 3, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,         .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+    // 4: voxelRadiancePrev (sampler3D)
+    { .binding = 4, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT }
+    };
+
+    VkDescriptorSetLayoutCreateInfo setLayoutInfo = {
+        .sType        = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        .bindingCount = 5,
+        .pBindings    = computeBindings
+    };
+    vkCreateDescriptorSetLayout(v->device, &setLayoutInfo, NULL, &v->voxelComputeSetLayout);
+
+    VkPipelineLayoutCreateInfo pipeLayoutInfo = {
+        .sType          = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        .setLayoutCount = 1,
+        .pSetLayouts    = &v->voxelComputeSetLayout
+    };
+    vkCreatePipelineLayout(v->device, &pipeLayoutInfo, NULL, &v->voxelComputePipeLayout);
+
+    mg_load_shader_source("shaders/voxel_mipmap.comp", srcVert, sizeof(srcVert));
+    VkShaderModule CompMipMapMod = mg_compile_glsl_module(v->device, srcVert, shaderc_compute_shader, err, sizeof(err));
+    if (CompMipMapMod == VK_NULL_HANDLE) printf("[PIPELINE_COMPUTE_VOXEL] %s\n", err);
+
+    v->pipelines[PIPELINE_MIPMAP_VOXEL] = mg_compute_pipeline_create(v->device,v->voxelComputePipeLayout,
+    CompMipMapMod, VK_NULL_HANDLE);
+    
+    vkDestroyShaderModule(v->device, CompMipMapMod, NULL);
+    
+    //PIPELINE DU COMPUTE SHADER 2
+    
+    mg_load_shader_source("shaders/voxel_bounce.comp", srcVert, sizeof(srcVert));
+    VkShaderModule CompVertMod = mg_compile_glsl_module(v->device, srcVert, shaderc_compute_shader, err, sizeof(err));
+    if (CompVertMod == VK_NULL_HANDLE) printf("[PIPELINE_COMPUTE_VOXEL] %s\n", err);
+
+    v->pipelines[PIPELINE_COMPUTE_VOXEL] = mg_compute_pipeline_create(v->device,v->voxelComputePipeLayout,
+    CompVertMod, VK_NULL_HANDLE);
+    
+    vkDestroyShaderModule(v->device, CompVertMod, NULL);
+    
+    //PIPELINE DU COMPUTE SHADER 2
+    /*
+
+    // (Assure-toi juste que son stageFlags inclut VK_SHADER_STAGE_FRAGMENT_BIT, ce qui est déjà le cas pour ta passe PBR)
+    VkDescriptorSetLayoutBinding voxelSet0[1] = {
+    // 0: ubo global
+        { .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT },
+    };
+
+    // Set 1 : albedoMap (binding 0) + shadowMap (binding 1)
+    VkDescriptorSetLayoutBinding voxelSet1[2] = {
+        { .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT },
+        { .binding = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT },
+    };
+
+    // Set 2 : Les 3 textures 3D en écriture (STORAGE_IMAGE pour imageStore)
+    VkDescriptorSetLayoutBinding voxelSet2[3] = {
+        { .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT }, // voxelAlbedo
+        { .binding = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT }, // voxelNormal
+        { .binding = 2, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT }, // voxelDirectLight
+    };
+
+    VkDescriptorSetLayoutCreateInfo DS0 = {
+        .sType        = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        .bindingCount = 1, // <-- Corrigé (était 1)
+        .pBindings    = voxelSet0
+    };
+    VkDescriptorSetLayoutCreateInfo DS1 = {
+        .sType        = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        .bindingCount = 2, // <-- Corrigé (était 1)
+        .pBindings    = voxelSet1
+    };
+    VkDescriptorSetLayoutCreateInfo DS2 = {
+        .sType        = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        .bindingCount = 3, // <-- Corrigé (était 1)
+        .pBindings    = voxelSet2
+    };
+
+    vkCreateDescriptorSetLayout(v->device, &DS0, NULL, &v->voxelizeSetLayouts[0]);
+    vkCreateDescriptorSetLayout(v->device, &DS1, NULL, &v->voxelizeSetLayouts[1]);
+    vkCreateDescriptorSetLayout(v->device, &DS2, NULL, &v->voxelizeSetLayouts[2]);
+
+    // Création du VkPipelineLayout pour PIPELINE_VOXELIZE
+    VkDescriptorSetLayout setLayouts[3] = {
+        v->voxelizeSetLayouts[0],        // Ton layout existant pour Set 0
+        v->voxelizeSetLayouts[1],       // Set 1 (albedo + shadowMap)
+        v->voxelizeSetLayouts[2]        // Set 2 (3x image3D)
+    };
+
+    VkPushConstantRange pcRange = {
+        .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+        .offset     = 0,
+        .size       = sizeof(mg_voxelize_push_constants) // model(64) + color(16) + voxelMin/axis(16) + voxelMax/pad(16) = 112 octets
+    };
+    
+    VkPipelineLayoutCreateInfo pipevoxelLayoutInfo = {
+        .sType                  = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        .setLayoutCount         = 3,
+        .pSetLayouts            = v->voxelizeSetLayouts,
+        .pushConstantRangeCount = 1,
+        .pPushConstantRanges    = &pcRange
+    };
+    vkCreatePipelineLayout(v->device, &pipevoxelLayoutInfo, NULL, &v->voxelGraphicPipeLayout);*/
+
+    /*// Set 2 : tes 3 textures 3D en écriture (inchangé)
+        VkDescriptorSetLayoutBinding voxelWriteBindings[3] = {
+            { .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT },
+            { .binding = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT },
+            { .binding = 2, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT }
+        };
+        VkDescriptorSetLayoutCreateInfo set2Info = {
+            .sType        = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            .bindingCount = 3,
+            .pBindings    = voxelWriteBindings
+        };
+        vkCreateDescriptorSetLayout(v->device, &set2Info, NULL, &v->voxelizeSetLayouts[2]);
+
+        // Set 3 : la Shadow Map seule (1 texture 2D)
+        VkDescriptorSetLayoutBinding shadowOnlyBinding = {
+            .binding         = 0,
+            .descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .descriptorCount = 1,
+            .stageFlags      = VK_SHADER_STAGE_FRAGMENT_BIT
+        };
+        VkDescriptorSetLayoutCreateInfo set3Info = {
+            .sType        = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            .bindingCount = 1,
+            .pBindings    = &shadowOnlyBinding
+        };
+        vkCreateDescriptorSetLayout(v->device, &set3Info, NULL, &v->voxelizeSetLayouts[3]);
+
+        // Pipeline Layout de voxelisation : réutilise v->sets[0] et v->sets[1] directement !
+        VkDescriptorSetLayout voxelPipeSets[4] = {
+            v->sets[0].handle,                // Set 0 : compatible 100% avec v->globalSet3D
+            v->sets[1].handle,                // Set 1 : compatible 100% avec mat->materialSet (3 textures PBR)
+            v->voxelizeSetLayouts[2],  // Set 2 : 3x image3D
+            v->voxelizeSetLayouts[3]   // Set 3 : shadowMap seule
+        };
+
+                VkPushConstantRange pcRange = {
+                .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                .offset     = 0,
+                .size       = sizeof(mg_voxelize_push_constants) // model(64) + color(16) + voxelMin/axis(16) + voxelMax/pad(16) = 112 octets
+            };
+    
+            VkPipelineLayoutCreateInfo pipevoxelLayoutInfo = {
+            .sType                  = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            .setLayoutCount         = 4,
+            .pSetLayouts            = voxelPipeSets,
+            .pushConstantRangeCount = 1,
+            .pPushConstantRanges    = &pcRange
+        };
+        vkCreatePipelineLayout(v->device, &pipevoxelLayoutInfo, NULL, &v->voxelGraphicPipeLayout);*/
+
+    
+        // Compiler voxelize.vert et voxelize.frag avec ton compilateur dynamique
+    // Set 3 : Tes 3 textures 3D en écriture (avec ton générateur de bind !)
+        mg_set_binding_desc set3Descs[3] = {
+            { .binding = 0, .type = MG_SLOT_STORAGE_IMAGE, .stages = VK_SHADER_STAGE_FRAGMENT_BIT }, // voxelAlbedo
+            { .binding = 1, .type = MG_SLOT_STORAGE_IMAGE, .stages = VK_SHADER_STAGE_FRAGMENT_BIT }, // voxelNormal
+            { .binding = 2, .type = MG_SLOT_STORAGE_IMAGE, .stages = VK_SHADER_STAGE_FRAGMENT_BIT }  // voxelDirectLight
+        };
+        mg_create_set_layout(v->device, set3Descs, 3, &v->sets[3]);
+
+        // Création de la signature du pipeline de voxelisation (réutilise Sets 0, 1, 2 existants + Set 3 !)
+        mg_create_pipelayout(v->device, v->sets, 4, sizeof(mg_voxelize_push_constants),
+                            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, &v->sigVoxelize);
+
+        mg_load_shader_source("shaders/voxelize.vert", srcVert, sizeof(srcVert));
+        mg_load_shader_source("shaders/voxelize.frag", srcFrag, sizeof(srcFrag));
+    
+        VkShaderModule voxelizeVertMod = mg_compile_glsl_module(v->device, srcVert, shaderc_vertex_shader, err, sizeof(err));
+        if (voxelizeVertMod == VK_NULL_HANDLE) printf("[VOXELIZE VERT ERR] %s\n", err);
+
+
+        VkShaderModule voxelizeFragMod = mg_compile_glsl_module(v->device, srcFrag, shaderc_fragment_shader, err, sizeof(err));
+        if (voxelizeFragMod == VK_NULL_HANDLE) printf("[VOXELIZE FRAG ERR] %s\n", err);
+    
+        // Création du pipeline avec ta signature
+        mg_pipeline_desc voxelisePipeDesc = {
+            .preset               = MG_PIPE_PRESET_2D_SCREEN,
+            .cullMode             = VK_CULL_MODE_NONE,
+            .frontFace            = VK_FRONT_FACE_CLOCKWISE,
+            .signature            = &v->sigVoxelize, // <-- Utilise ta signature mg_* !
+            .vertShader           = voxelizeVertMod,
+            .fragShader           = voxelizeFragMod,
+            .colorFormat          = VK_FORMAT_UNDEFINED,
+            .depthFormat          = VK_FORMAT_UNDEFINED,
+            .vertexBindings       = &vBind,
+            .vertexBindingCount   = 1,
+            .vertexAttributes     = vAttrs,
+            .vertexAttributeCount = 3,
+            .shadowlike           = false
+        };
+        v->pipelines[PIPELINE_VOXELIZE] = mg_pipeline_create(v->device, &voxelisePipeDesc, VK_NULL_HANDLE);
+
+    
+
+    
+
+    vkDestroyShaderModule(v->device, voxelizeVertMod, NULL);
+    vkDestroyShaderModule(v->device, voxelizeFragMod, NULL);
+
+
+
 
     // =========================================================================
     // 3. HEAPS, GÉOMÉTRIES & TEXTURES
@@ -1386,6 +1636,68 @@ bool mg_init_3d_demo(mg_vulkan* v, mg_swapchain* sc) {
     // Upload des textures KTX de Sponza
     mg_scene_upload_textures(&v->sponzaTextureHeap, &v->uploadHeap, v->graphicsQueue, v->commandPool, &v->sponza, &v->sponzaTextures,&v->sponzaTexturesCount);
     printf("3. Upload Sponza OK\n");
+
+    // Texture 3D de radiance (128x128x128, 8 mipmaps, filtrage trilinéaire)
+
+    bool result;// 1. Les 3 textures G-Buffer de voxelisation (128x128x128, 1 seul mip, pas de sampler)
+    mg_texture_desc gVoxelDesc = {
+        .width         = 128,
+        .height        = 128,
+        .depth         = 128,
+        .mipLevels     = 1,
+        .format        = VK_FORMAT_R8G8B8A8_UNORM,
+        .usage         = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+        .createSampler = false
+    };
+    result = mg_texture_create(&v->vramTextureHeap, &gVoxelDesc, &v->voxelAlbedo);
+    result = mg_texture_create(&v->vramTextureHeap, &gVoxelDesc, &v->voxelNormal);
+
+    gVoxelDesc.format = VK_FORMAT_R16G16B16A16_SFLOAT; // Haute précision pour la lumière directe
+    result = mg_texture_create(&v->vramTextureHeap, &gVoxelDesc, &v->voxelDirectLight);
+
+    // 2. Tes 2 textures ping-pong de radiance (128x128x128, 8 mipmaps, filtrage trilinéaire)
+    mg_texture_desc radDesc = {
+        .width         = 128,
+        .height        = 128,
+        .depth         = 128,
+        .mipLevels     = 8,
+        .format        = VK_FORMAT_R16G16B16A16_SFLOAT,
+        .usage         = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+        .createSampler = true,
+        .filter        = VK_FILTER_LINEAR,
+        .addressMode   = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
+    };
+    result = mg_texture_create(&v->vramTextureHeap, &radDesc, &v->voxelRadiance[0]);
+    result = mg_texture_create(&v->vramTextureHeap, &radDesc, &v->voxelRadiance[1]);
+
+    // Dans ta structure mg_vulkan : remplace VkDescriptorSet shadowSet; par VkDescriptorSet shadowSets[2];
+
+    for (int i = 0; i < 2; i++) {
+    mg_binding_write shadowAndGiWrites[2] = {
+        {
+            .binding   = 0,
+            .type      = MG_SLOT_TEXTURE_2D,
+            .imageView = sc->shadowImageView,
+            .sampler   = sc->shadowSampler
+        },
+        {
+            .binding   = 1,
+            .type      = MG_SLOT_TEXTURE_2D, // C'est le même VkDescriptorType (COMBINED_IMAGE_SAMPLER)
+            .imageView = v->voxelRadiance[i].view,
+            .sampler   = v->voxelRadiance[i].sampler
+        }
+    };
+
+    v->shadowSets[i] = mg_descriptor_create(
+        v->device,
+        v->descriptorPool,
+        &v->frameRing,
+        &v->sets[2],
+        shadowAndGiWrites,
+        2 // <-- On écrit maintenant les 2 bindings !
+    );
+    }
+
     
     // =========================================================================
     // 4. MATÉRIAUX (Maintenant que v->pipe3D et v->sig3D sont prêts)
@@ -1424,6 +1736,7 @@ bool mg_init_3d_demo(mg_vulkan* v, mg_swapchain* sc) {
 
     // 5. Nettoyage RAM CPU
     mg_scene_free_cpu_data(&v->sponza);
+    mg_init_voxel_descriptors(v);
 
     return true;
 }
@@ -1468,6 +1781,12 @@ void mg_destroy_3d_demo(mg_vulkan* v) {
     mg_texture_destroy(v->device, &v->defaultWhiteTex);
     mg_texture_destroy(v->device, &v->defaultNormalTex);
     mg_texture_destroy(v->device, &v->defaultOrmTex);
+
+    mg_texture_destroy(v->device, &v->voxelDirectLight);
+    mg_texture_destroy(v->device, &v->voxelAlbedo);
+    mg_texture_destroy(v->device, &v->voxelNormal);
+    mg_texture_destroy(v->device, &v->voxelRadiance[0]);
+    mg_texture_destroy(v->device, &v->voxelRadiance[1]);
 
     // Détruire les textures GPU de Sponza
     if (v->sponzaTextures) {
@@ -1532,6 +1851,20 @@ void mg_destroy_3d_demo(mg_vulkan* v) {
     }
 
     
+    if (v->pipelines[PIPELINE_MIPMAP_VOXEL] != VK_NULL_HANDLE) {
+        vkDestroyPipeline(v->device, v->pipelines[PIPELINE_MIPMAP_VOXEL], NULL);
+        v->pipelines[PIPELINE_MIPMAP_VOXEL] = VK_NULL_HANDLE;
+    }
+    if (v->pipelines[PIPELINE_COMPUTE_VOXEL] != VK_NULL_HANDLE) {
+        vkDestroyPipeline(v->device, v->pipelines[PIPELINE_COMPUTE_VOXEL], NULL);
+        v->pipelines[PIPELINE_COMPUTE_VOXEL] = VK_NULL_HANDLE;
+    }
+    if (v->pipelines[PIPELINE_VOXELIZE] != VK_NULL_HANDLE) {
+        vkDestroyPipeline(v->device, v->pipelines[PIPELINE_VOXELIZE], NULL);
+        v->pipelines[PIPELINE_VOXELIZE] = VK_NULL_HANDLE;
+    }
+
+    
 
 
     vkDestroyPipeline(v->device, v->pipelines[1], NULL);
@@ -1544,6 +1877,14 @@ void mg_destroy_3d_demo(mg_vulkan* v) {
     mg_set_layout_destroy(v->device, &v->sets[0]);
     mg_set_layout_destroy(v->device, &v->sets[1]);
     mg_set_layout_destroy(v->device, &v->sets[2]);
+    
+    vkDestroyPipelineLayout(v->device, v->voxelComputePipeLayout, NULL);
+    vkDestroyPipelineLayout(v->device, v->voxelGraphicPipeLayout, NULL);
+    
+    vkDestroyDescriptorSetLayout(v->device, v->voxelizeSetLayouts[0], NULL);
+    vkDestroyDescriptorSetLayout(v->device, v->voxelizeSetLayouts[1], NULL);
+    vkDestroyDescriptorSetLayout(v->device, v->voxelizeSetLayouts[2], NULL);
+    vkDestroyDescriptorSetLayout(v->device, v->voxelComputeSetLayout, NULL);
 
     // 4. Détruire les ressources géométriques et textures (Buffers, Images, ImageViews)
     mg_mesh_destroy(v->device, &v->cubeMesh);
@@ -1588,7 +1929,7 @@ void mg_trigger_shader_compile(mg_vulkan* v,uint32_t pslot) {
         .enableBlend = true
     };
 
-    VkPipeline newPipe = mg_pipeline_create(v->device, &pipeDesc);
+    VkPipeline newPipe = mg_pipeline_create(v->device, &pipeDesc,VK_NULL_HANDLE);
     vkDestroyShaderModule(v->device, vertMod, NULL);
     vkDestroyShaderModule(v->device, newFrag, NULL);
 
@@ -1712,6 +2053,7 @@ static inline void mg_drawshadowmap(VkCommandBuffer cmd,mg_vulkan* v,mg_object_p
                                 0, 1, &v->globalSet3D, 1, &globalOffset);
 
         
+        vkCmdSetDepthBiasEnable(cmd, VK_TRUE);
         vkCmdSetDepthBias(cmd, s_biasConstant, 0.0f, s_biasSlope);
         bool needAlphaSwitch = true;
         int32_t last_matIdx = -2;
@@ -1898,6 +2240,285 @@ static inline float mg_vec3_rot_xy(float out[3],float in[3], float a)
     return norm;
 }
 
+// Helper rapide pour écrire un VkWriteDescriptorSet
+static VkWriteDescriptorSet make_img_write(VkDescriptorSet set, uint32_t binding, VkDescriptorType type, const VkDescriptorImageInfo* info) {
+    return (VkWriteDescriptorSet){
+        .sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        .dstSet          = set,
+        .dstBinding      = binding,
+        .descriptorCount = 1,
+        .descriptorType  = type,
+        .pImageInfo      = info
+    };
+}
+
+void mg_init_voxel_descriptors(mg_vulkan* v)
+{
+    // 1. Allocation des sets
+    VkDescriptorSetLayout layouts[17];
+    layouts[0] = v->sets[3].handle; // Set 2 pour PIPELINE_VOXELIZE
+    for (int i = 1; i < 17; i++) {
+        layouts[i] = v->voxelComputeSetLayout; // 2 sets bounce + 14 sets mipmap
+    }
+
+    VkDescriptorSet allocatedSets[17];
+    VkDescriptorSetAllocateInfo allocInfo = {
+        .sType              = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+        .descriptorPool     = v->descriptorPool, // Ton pool existant (vérifie qu'il a assez de STORAGE_IMAGE et COMBINED_IMAGE_SAMPLER)
+        .descriptorSetCount = 17,
+        .pSetLayouts        = layouts
+    };
+    vkAllocateDescriptorSets(v->device, &allocInfo, allocatedSets);
+
+    v->voxelizeWriteSet    = allocatedSets[0];
+    v->voxelBounceSet[0]   = allocatedSets[1];
+    v->voxelBounceSet[1]   = allocatedSets[2];
+    for (int m = 0; m < 7; m++) {
+        v->voxelMipSets[0][m] = allocatedSets[3 + m];
+        v->voxelMipSets[1][m] = allocatedSets[10 + m];
+    }
+
+    // 2. Mise à jour du Set de Voxelisation (Set 2 : bindings 0, 1, 2)
+    VkDescriptorImageInfo voxWriteInfos[3] = {
+        { VK_NULL_HANDLE, v->voxelAlbedo.view,      VK_IMAGE_LAYOUT_GENERAL },
+        { VK_NULL_HANDLE, v->voxelNormal.view,      VK_IMAGE_LAYOUT_GENERAL },
+        { VK_NULL_HANDLE, v->voxelDirectLight.view, VK_IMAGE_LAYOUT_GENERAL }
+    };
+    VkWriteDescriptorSet voxWrites[3] = {
+        make_img_write(v->voxelizeWriteSet, 0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &voxWriteInfos[0]),
+        make_img_write(v->voxelizeWriteSet, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &voxWriteInfos[1]),
+        make_img_write(v->voxelizeWriteSet, 2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &voxWriteInfos[2])
+    };
+    vkUpdateDescriptorSets(v->device, 3, voxWrites, 0, NULL);
+
+    // 3. Mise à jour des Sets Compute (Bounce + Mipmaps pour Ping-Pong 0 et 1)
+    for (int p = 0; p < 2; p++) {
+        int prev = 1 - p;
+
+        // A. Set Bounce (voxel_bounce.comp)
+        // Remarque : on utilise directement v->voxelRadiance[p].mipViews[0] et v->voxelRadiance[prev].sampler !
+        VkDescriptorImageInfo bounceInfos[5] = {
+            { VK_NULL_HANDLE, v->voxelAlbedo.view,             VK_IMAGE_LAYOUT_GENERAL },
+            { VK_NULL_HANDLE, v->voxelNormal.view,             VK_IMAGE_LAYOUT_GENERAL },
+            { VK_NULL_HANDLE, v->voxelDirectLight.view,        VK_IMAGE_LAYOUT_GENERAL },
+            { VK_NULL_HANDLE, v->voxelRadiance[p].mipViews[0], VK_IMAGE_LAYOUT_GENERAL },
+            { v->voxelRadiance[prev].sampler, v->voxelRadiance[prev].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL }
+        };
+        VkWriteDescriptorSet bounceWrites[5] = {
+            make_img_write(v->voxelBounceSet[p], 0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,         &bounceInfos[0]),
+            make_img_write(v->voxelBounceSet[p], 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,         &bounceInfos[1]),
+            make_img_write(v->voxelBounceSet[p], 2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,         &bounceInfos[2]),
+            make_img_write(v->voxelBounceSet[p], 3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,         &bounceInfos[3]),
+            make_img_write(v->voxelBounceSet[p], 4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &bounceInfos[4])
+        };
+        vkUpdateDescriptorSets(v->device, 5, bounceWrites, 0, NULL);
+
+        // B. Sets Mipmap (voxel_mipmap.comp) : m = 1..7
+        for (uint32_t m = 1; m < 8; m++) {
+            VkDescriptorSet mipSet = v->voxelMipSets[p][m - 1];
+            VkDescriptorImageInfo mipInfos[5] = {
+                { VK_NULL_HANDLE, v->voxelRadiance[p].mipViews[m - 1], VK_IMAGE_LAYOUT_GENERAL }, // binding 0: srcMip
+                { VK_NULL_HANDLE, v->voxelRadiance[p].mipViews[m],     VK_IMAGE_LAYOUT_GENERAL }, // binding 1: dstMip
+                { VK_NULL_HANDLE, v->voxelDirectLight.view,            VK_IMAGE_LAYOUT_GENERAL }, // dummy valide
+                { VK_NULL_HANDLE, v->voxelRadiance[p].mipViews[0],     VK_IMAGE_LAYOUT_GENERAL }, // dummy valide
+                { v->voxelRadiance[prev].sampler, v->voxelRadiance[prev].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } // dummy valide
+            };
+            VkWriteDescriptorSet mipWrites[5] = {
+                make_img_write(mipSet, 0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,         &mipInfos[0]),
+                make_img_write(mipSet, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,         &mipInfos[1]),
+                make_img_write(mipSet, 2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,         &mipInfos[2]),
+                make_img_write(mipSet, 3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,         &mipInfos[3]),
+                make_img_write(mipSet, 4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &mipInfos[4])
+            };
+            vkUpdateDescriptorSets(v->device, 5, mipWrites, 0, NULL);
+        }
+    }
+}
+
+static void cmd_voxel_barrier(
+    VkCommandBuffer cmd,
+    VkImage image,
+    uint32_t baseMip, uint32_t mipCount,
+    VkPipelineStageFlags2 srcStage, VkAccessFlags2 srcAccess,
+    VkPipelineStageFlags2 dstStage, VkAccessFlags2 dstAccess,
+    VkImageLayout oldLayout, VkImageLayout newLayout)
+{
+    VkImageMemoryBarrier2 barrier = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+        .srcStageMask = srcStage,
+        .srcAccessMask = srcAccess,
+        .dstStageMask = dstStage,
+        .dstAccessMask = dstAccess,
+        .oldLayout = oldLayout,
+        .newLayout = newLayout,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = image,
+        .subresourceRange = {
+            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+            .baseMipLevel = baseMip,
+            .levelCount = mipCount,
+            .baseArrayLayer = 0,
+            .layerCount = 1
+        }
+    };
+
+    VkDependencyInfo depInfo = {
+        .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+        .imageMemoryBarrierCount = 1,
+        .pImageMemoryBarriers = &barrier
+    };
+
+    vkCmdPipelineBarrier2(cmd, &depInfo);
+}
+
+typedef struct puscst
+{
+    float model[16];
+    float color[4];
+    float voxelmin[3];
+    int32_t  axis;
+    float voxelmax[3];
+    float _pad;    /* data */
+}puscst;
+
+void mg_record_voxel_gi(VkCommandBuffer cmd, mg_vulkan *v, 
+                        uint32_t frameCounter,
+                        VkDescriptorSet *pDescriptorSets, 
+                        const uint32_t *pDynamicOffsets,
+                        mg_render_pass_ctx *pctx,
+                        mg_object_push_constants *pobjData)
+{
+    const uint32_t curr = frameCounter % 2;
+    const uint32_t prev = 1 - curr;
+
+    // 1. Clear des 3 grilles G-Buffer + grille Radiance courante
+    VkImage clearTargets[4] = {
+        v->voxelAlbedo.image,
+        v->voxelNormal.image,
+        v->voxelDirectLight.image,
+        v->voxelRadiance[curr].image
+    };
+
+    VkClearColorValue zero = { .float32 = {0.0f, 0.0f, 0.0f, 0.0f} };
+    for (int i = 0; i < 4; i++) {
+        uint32_t mips = (i == 3) ? VOXEL_MIP_LEVELS : 1;
+        cmd_voxel_barrier(cmd, clearTargets[i], 0, mips,
+            VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+            VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+
+        VkImageSubresourceRange range = { VK_IMAGE_ASPECT_COLOR_BIT, 0, mips, 0, 1 };
+        vkCmdClearColorImage(cmd, clearTargets[i], VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &range);
+
+        cmd_voxel_barrier(cmd, clearTargets[i], 0, mips,
+            VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT,
+            VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+    }
+
+    // 2. Passe de Voxelisation (128x128, 3 axes)
+    VkRenderingInfo renderInfo = {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+        .renderArea = { {0, 0}, {VOXEL_RES, VOXEL_RES} },
+        .layerCount = 1
+    };
+    vkCmdBeginRendering(cmd, &renderInfo);
+
+    VkViewport vp = { 0.0f, 0.0f, (float)VOXEL_RES, (float)VOXEL_RES, 0.0f, 1.0f };
+    VkRect2D sc = { {0, 0}, {VOXEL_RES, VOXEL_RES} };
+    vkCmdSetViewport(cmd, 0, 1, &vp);
+    vkCmdSetScissor(cmd, 0, 1, &sc);
+
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->pipelines[PIPELINE_VOXELIZE]);
+    
+    // CORRECTION 1 : On utilise v->sigVoxelize.pipelineLayout partout ici
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->sigVoxelize.pipelineLayout, 0, 1, pDescriptorSets, 1, pDynamicOffsets);
+    
+    // CORRECTION 2 : voxelizeWriteSet est sur le Set 3 (et non le Set 2)
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->sigVoxelize.pipelineLayout, 3, 1, &v->voxelizeWriteSet, 0, NULL);
+
+    puscst test = {
+        .color = { 1.0f, 1.0f, 1.0f, 1.0f },
+        .voxelmin = { -20.0f, -5.0f, -20.0f },
+        .voxelmax = { 20.0f, 25.0f, 20.0f }
+    };
+        
+    for (uint32_t axis = 0; axis < 3; axis++) {
+        int32_t last_matIdx = -2;
+        for (uint32_t i = 0; i < v->sponza.partCount0; i++) {
+            int32_t matIdx = v->sponza.parts_opaque[i].materialIndex;
+
+            if (matIdx != last_matIdx) {
+                mg_material* mat = (matIdx >= 0 && (uint32_t)matIdx < v->sponzaMaterialCount)
+                                ? &v->sponzaMaterials[matIdx]
+                                : &v->cubeMaterial;
+
+                // CORRECTION 1 bis : v->sigVoxelize.pipelineLayout ici aussi
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->sigVoxelize.pipelineLayout,
+                                        1, 1, &mat->materialSet, 0, NULL);
+                last_matIdx = matIdx;
+            }
+
+            test.axis = axis;
+            memcpy(test.model, v->sponza.parts_opaque[i].model, sizeof(float) * 16);
+            
+            // CORRECTION 1 ter : v->sigVoxelize.pipelineLayout ici aussi
+            vkCmdPushConstants(
+                cmd,
+                v->sigVoxelize.pipelineLayout,
+                VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                0,
+                sizeof(puscst),
+                &test
+            );
+
+            VkDeviceSize offset = 0;
+            vkCmdBindVertexBuffers(cmd, 0, 1, &v->sponza.parts_opaque[i].mesh.vertexBuffer.handle, &offset);
+            vkCmdBindIndexBuffer(cmd, v->sponza.parts_opaque[i].mesh.indexBuffer.handle, 0, VK_INDEX_TYPE_UINT32);
+            vkCmdDrawIndexed(cmd, v->sponza.parts_opaque[i].mesh.indexCount, 1, 0, 0, 0);
+        }
+    }
+
+    vkCmdEndRendering(cmd);
+
+    // 3. Rebond de radiosité (voxel_bounce.comp)
+    for (int i = 0; i < 3; i++) {
+        cmd_voxel_barrier(cmd, clearTargets[i], 0, 1,
+            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+            VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+    }
+
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, v->pipelines[PIPELINE_COMPUTE_VOXEL]);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, v->voxelComputePipeLayout, 0, 1, &v->voxelBounceSet[curr], 0, NULL);
+    vkCmdDispatch(cmd, 32, 32, 32);
+
+    // 4. Génération des 7 mips restants (mip 1 -> mip 7)
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, v->pipelines[PIPELINE_MIPMAP_VOXEL]);
+
+    for (uint32_t m = 1; m < VOXEL_MIP_LEVELS; m++) {
+        cmd_voxel_barrier(cmd, v->voxelRadiance[curr].image, m - 1, 1,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+            VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, v->voxelComputePipeLayout, 0, 1, &v->voxelMipSets[curr][m - 1], 0, NULL);
+
+        uint32_t mipRes = VOXEL_RES >> m;
+        uint32_t groups = (mipRes + 3) / 4;
+        vkCmdDispatch(cmd, groups, groups, groups);
+    }
+
+    // 5. Transition finale pour le Cone Tracing
+    cmd_voxel_barrier(cmd, v->voxelRadiance[curr].image, 0, VOXEL_MIP_LEVELS,
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        VK_ACCESS_2_SHADER_READ_BIT,
+        VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+}
+
 
 
 void mg_vulkan_next_frame(uint32_t win_width, uint32_t win_height) {
@@ -1942,6 +2563,10 @@ void mg_vulkan_next_frame(uint32_t win_width, uint32_t win_height) {
 
     // 4. Réinitialiser le curseur de la tranche Ring Buffer correspondant à cette frame
     mg_ring_begin_frame(&v->frameRing, v->currentFrame);
+    uint32_t globalOffset = 0;
+    mg_global_frame_ubo* ubo = MG_RING_PUSH_UBO(&v->frameRing, mg_global_frame_ubo, &globalOffset);
+    mg_object_push_constants objPC = { .color = { 1.0f, 1.0f, 1.0f, 1.0f } };
+    sn_Interface* itf = mg_get();
                                           
     // 5. Préparation UI & Enregistrement des commandes dans frame->commandBuffer
     mg_tick();
@@ -2087,11 +2712,7 @@ void mg_vulkan_next_frame(uint32_t win_width, uint32_t win_height) {
         .pDepthAttachment = &depthAttachment
     };
     
-    uint32_t globalOffset = 0;
-    mg_global_frame_ubo* ubo = MG_RING_PUSH_UBO(&v->frameRing, mg_global_frame_ubo, &globalOffset);
-    mg_object_push_constants objPC = { .color = { 1.0f, 1.0f, 1.0f, 1.0f } };
-            
-    sn_Interface* itf = mg_get();
+    
     
     // 1. Vue depuis le soleil (ex: posé à 25m dans la direction du soleil, regardant l'origine)
    
@@ -2116,26 +2737,8 @@ void mg_vulkan_next_frame(uint32_t win_width, uint32_t win_height) {
     float lightProj[16];
     mg_mat4_ortho_vulkan(lightProj, -20.0f, 20.0f, -20.0f, 20.0f, 1.0f, 60.0f);
     mg_mat4_mul(ubo->lightSpaceMatrix, lightProj, lightView);
-       
 
-    mg_drawshadowmap(cmd,v,objPC,globalOffset);
-    
-    vkCmdBeginRendering(cmd, &renderingInfo);
-
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->sig3D.pipelineLayout,
-                        2, 1, &v->shadowSet, 0, NULL);
-    
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->pipelines[0]);
-        frame->pipeline_state = PIPELINE_USED;
-
-        VkViewport viewport = { 0.0f, 0.0f, (float)sc->swapchainExtent.width, (float)sc->swapchainExtent.height, 0.0f, 1.0f };
-        VkRect2D scissor = { {0, 0}, sc->swapchainExtent };
-        vkCmdSetViewport(cmd, 0, 1, &viewport);
-        vkCmdSetScissor(cmd, 0, 1, &scissor);
-
-        mg_layout_bind(cmd, &v->tvLayout, NULL);
-
-        // Calcul du ratio 4:3 (ou 16:10) centré pour que l'écran 8-bits ne soit pas déformé
+    // Calcul du ratio 4:3 (ou 16:10) centré pour que l'écran 8-bits ne soit pas déformé
         float winAspect = (float)sc->swapchainExtent.width / (float)sc->swapchainExtent.height;
         float tvAspect  = (float)TV_WIDTH / (float)TV_HEIGHT; // 1.6f (320/200)
         QuadPushConstants pc = { .pos = { 0.0f, 0.0f }, .scale = { 1.0f, 1.0f } };
@@ -2145,12 +2748,7 @@ void mg_vulkan_next_frame(uint32_t win_width, uint32_t win_height) {
             pc.scale[1] = winAspect / tvAspect; // Bandes noires en haut/bas (Letterbox)
         }
 
-        vkCmdPushConstants(cmd, v->tvLayout.pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), &pc);
-        vkCmdDraw(cmd, 6, 1, 0, 0);
-
-
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->sig3D.pipelineLayout,
-                    2, 1, &v->shadowSet, 0, NULL);
+        
         // Allouer le UBO global de la frame dans le Ring Buffer
         
 
@@ -2191,12 +2789,53 @@ void mg_vulkan_next_frame(uint32_t win_width, uint32_t win_height) {
         if (itf->Keys[31].pressed) fwd   -= 1.0f;
         if (itf->Keys[32].pressed) right += 1.0f;
         if (itf->Keys[30].pressed) right -= 1.0f;
-        if (itf->Keys[46].pressed) up    += 1.0f;
-        if (itf->Keys[18].pressed) up    -= 1.0f;
+        if (itf->Keys[46].pressed) up    -= 1.0f;
+        if (itf->Keys[18].pressed) up    += 1.0f;
 
         mg_pga_camera_update(&v->cam3D, fwd, right, up, -itf->delta_smoothX , -itf->delta_smoothY , itf->delta_time);
         itf->delta_directX = itf->delta_directY = 0.0f;
         mg_pga_camera_get_view(&v->cam3D, ubo->view);
+       
+
+    mg_drawshadowmap(cmd,v,objPC,globalOffset);
+
+    uint32_t curr = v->FrameCounter % 2;
+
+    // 1. Passe Shadow Map -> remplit uShadowMap
+    // 2. Passe Radiosité  -> remplit voxelRadiance[curr] (en lisant voxelRadiance[prev])
+    mg_render_pass_ctx pass3D;
+        
+    mg_render_begin_pass(&pass3D, cmd, v->sig3D.pipelineLayout, v->globalSet3D, globalOffset);
+
+    
+        
+    mg_record_voxel_gi(cmd, v, v->FrameCounter, &v->globalSet3D, &globalOffset,&pass3D,&objPC);
+
+    // 3. Passe PBR finale -> lit uShadowMap + voxelRadiance[curr]
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->sig3D.pipelineLayout,
+                            2, 1, &v->shadowSets[curr], 0, NULL);
+    
+    vkCmdBeginRendering(cmd, &renderingInfo);
+
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->sig3D.pipelineLayout,
+                        2, 1, &v->shadowSets[curr], 0, NULL);
+    
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->pipelines[0]);
+        frame->pipeline_state = PIPELINE_USED;
+
+        VkViewport viewport = { 0.0f, 0.0f, (float)sc->swapchainExtent.width, (float)sc->swapchainExtent.height, 0.0f, 1.0f };
+        VkRect2D scissor = { {0, 0}, sc->swapchainExtent };
+        vkCmdSetViewport(cmd, 0, 1, &viewport);
+        vkCmdSetScissor(cmd, 0, 1, &scissor);
+
+        mg_layout_bind(cmd, &v->tvLayout, NULL);
+
+        vkCmdPushConstants(cmd, v->tvLayout.pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), &pc);
+        vkCmdDraw(cmd, 6, 1, 0, 0);
+
+
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->sig3D.pipelineLayout,
+                    2, 1, &v->shadowSets[curr], 0, NULL);
 
             /*sn_Interface* itf = mg_get();
 
@@ -2238,9 +2877,7 @@ void mg_vulkan_next_frame(uint32_t win_width, uint32_t win_height) {
             vkCmdBindIndexBuffer(cmd, v->sponza.parts[i].mesh.indexBuffer.handle, 0, VK_INDEX_TYPE_UINT32);
             vkCmdDrawIndexed(cmd, v->sponza.parts[i].mesh.indexCount, 1, 0, 0, 0);
         }*/
-        mg_render_pass_ctx pass3D;
         
-        mg_render_begin_pass(&pass3D, cmd, v->sig3D.pipelineLayout, v->globalSet3D, globalOffset);
         
         //vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->pipelines[PIPELINE_ALPHA]);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->pipe3D);
@@ -2450,6 +3087,7 @@ void mg_vulkan_next_frame(uint32_t win_width, uint32_t win_height) {
 
     // 8. Passer à la frame suivante (0 -> 1 -> 0 -> 1...) SANS vkQueueWaitIdle !
     v->currentFrame = (v->currentFrame + 1) % MAX_FRAMES_IN_FLIGHT;
+    v->FrameCounter++;
 }
 
 /*

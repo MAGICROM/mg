@@ -13,8 +13,8 @@ set(TESTFILE_DIRECTORY ${PROJECT_SOURCE_DIR}/arch)
 find_package(Vulkan REQUIRED)
 message(STATUS "Vulkan found in: ${SHADERC_LIB}")
 
-set(VULKAN_INCLUDE_DIR  Z:/VulkanSDK/1.4.335.0/Include)
-set(VULKAN_LIB_DIR      Z:/VulkanSDK/1.4.335.0/Lib)  
+set(VULKAN_INCLUDE_DIR  Z:/VulkanSDK/1.4.363.1/Include)
+set(VULKAN_LIB_DIR      Z:/VulkanSDK/1.4.363.1/Lib)  
 
 #==============================================================================
 # IMGUI
@@ -53,6 +53,7 @@ add_executable(${PROJECT_NAME}
     mg_mesh.c
     mg_pga.c 
     mg_gui.cpp
+    mg_voxel3d.c
 )
 
 target_include_directories(${PROJECT_NAME} PRIVATE

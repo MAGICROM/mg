@@ -1,20 +1,16 @@
 #include "mg_pipeline.h"
 
-VkPipeline mg_pipeline_create(VkDevice device, const mg_pipeline_desc* desc) {
+VkPipeline mg_pipeline_create(VkDevice device, const mg_pipeline_desc* desc, VkPipelineLayout rawPipelineLayout) {
     if (!desc) {
         return VK_NULL_HANDLE;
     }
 
-    // Résolution du VkPipelineLayout (nouvelle signature ou ancien layout)
-    VkPipelineLayout rawPipelineLayout = VK_NULL_HANDLE;
     if (desc->signature) {
         rawPipelineLayout = desc->signature->pipelineLayout;
     } else if (desc->layout) {
         rawPipelineLayout = desc->layout->pipelineLayout;
     }
-    if (rawPipelineLayout == VK_NULL_HANDLE) {
-        return VK_NULL_HANDLE;
-    }
+    
 
     // Valeurs de travail (initialisées depuis desc, puis ajustées si un preset est choisi)
     VkPrimitiveTopology topology = desc->topology ? desc->topology : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
@@ -168,12 +164,23 @@ VkPipeline mg_pipeline_create(VkDevice device, const mg_pipeline_desc* desc) {
 
     // 9. Dynamic States
     VkDynamicState dynamicStates[] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+    VkDynamicState dynamicStatesBias[] = {
+    VK_DYNAMIC_STATE_VIEWPORT,
+    VK_DYNAMIC_STATE_SCISSOR,
+    VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE, // Pour appeler vkCmdSetDepthBiasEnable
+    VK_DYNAMIC_STATE_DEPTH_BIAS         // Pour appeler vkCmdSetDepthBias
+    }; 
     VkPipelineDynamicStateCreateInfo dynamicState = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
         .dynamicStateCount = 2,
         .pDynamicStates = dynamicStates
     };
 
+    if( desc->shadowlike )
+    {
+        dynamicState.dynamicStateCount = 4;
+        dynamicState.pDynamicStates = dynamicStatesBias;
+    }
     // 10. Dynamic Rendering (Vulkan 1.3)
     VkPipelineRenderingCreateInfo renderingInfo = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
@@ -231,3 +238,4 @@ VkPipeline mg_compute_pipeline_create(
     }
     return pipeline;
 }
+

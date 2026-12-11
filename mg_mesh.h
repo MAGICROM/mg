@@ -77,6 +77,7 @@ typedef struct {
 
     mg_cpu_texture* textures;
     uint32_t textureCount;
+    
     VkDeviceSize totalTextureBytes;
 } mg_loaded_scene;
 

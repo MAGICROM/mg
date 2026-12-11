@@ -6,6 +6,7 @@ static VkDescriptorType mg_to_vk_descriptor_type(mg_slot_type type) {
     switch (type) {
         case MG_SLOT_DYNAMIC_UBO:    return VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
         case MG_SLOT_STORAGE_BUFFER: return VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        case MG_SLOT_STORAGE_IMAGE:  return VK_DESCRIPTOR_TYPE_STORAGE_IMAGE; // <-- Ajoute cette ligne
         case MG_SLOT_TEXTURE_2D:
         default:                     return VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     }

@@ -60,6 +60,9 @@ void mg_buffer_destroy(VkDevice device, mg_buffer* buf);
 typedef struct {
     uint32_t width;
     uint32_t height;
+    uint32_t depth;       // 0 ou 1 = 2D, > 1 = 3D (VK_IMAGE_TYPE_3D)
+    uint32_t mipLevels;   // 0 ou 1 = 1 seul niveau
+    
     VkFormat format;          // ex: VK_FORMAT_R8G8B8A8_UNORM ou VK_FORMAT_D32_SFLOAT
     VkImageUsageFlags usage;  // ex: SAMPLED_BIT | TRANSFER_DST_BIT ou DEPTH_STENCIL_ATTACHMENT_BIT
     VkFilter filter;          // VK_FILTER_NEAREST (pixel art) ou VK_FILTER_LINEAR (0 = NEAREST)
@@ -68,15 +71,18 @@ typedef struct {
 } mg_texture_desc;
 
 typedef struct {
-    VkImage image;
-    VkImageView view;
-    VkSampler sampler;        // VK_NULL_HANDLE si createSampler == false
-    VkDeviceSize heapOffset;
-    uint32_t width;
-    uint32_t height;
-    VkFormat format;
-    VkImageAspectFlags aspectMask; // COLOR_BIT ou DEPTH_BIT déduit automatiquement
-    VkImageLayout currentLayout;   // Suivi automatique de l'état de la barrière !
+    VkImage        image;
+    VkImageView    view;
+    VkImageView    mipViews[12]; // Vues individuelles par mipmap (jusqu'à 2048^3)
+    VkSampler      sampler;
+    VkDeviceSize   heapOffset;
+    uint32_t       width;
+    uint32_t       height;
+    uint32_t       depth;
+    uint32_t       mipLevels;
+    VkFormat       format;
+    VkImageLayout  currentLayout;
+    VkImageAspectFlags aspectMask;
 } mg_texture;
 
 // Crée VkImage + l'alloue dans le heap + crée VkImageView (+ VkSampler optionnel)
