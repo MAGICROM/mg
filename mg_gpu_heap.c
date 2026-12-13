@@ -418,7 +418,7 @@ bool mg_heap_init_for_textures(mg_gpu_heap* heap, VkPhysicalDevice physDev, VkDe
     heap->device = device;
     heap->capacity = size;
 
-    // Image témoin RGBA8 pour récupérer le vrai memoryTypeBits matériel des textures 2D
+    // Image témoin RGBA8 pour récupérer le vrai memoryTypeBits matériel des cpu_textures 2D
     VkImage dummyImg;
     VkImageCreateInfo imgInfo = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
@@ -453,7 +453,7 @@ bool mg_heap_init_for_textures(mg_gpu_heap* heap, VkPhysicalDevice physDev, VkDe
     };
 
     if (vkAllocateMemory(device, &allocInfo, NULL, &heap->memory) != VK_SUCCESS) {
-        fprintf(stderr, "[GPU Heap] Echec vkAllocateMemory textures (%llu octets)\n", (unsigned long long)size);
+        fprintf(stderr, "[GPU Heap] Echec vkAllocateMemory cpu_textures (%llu octets)\n", (unsigned long long)size);
         return false;
     }
 

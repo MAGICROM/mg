@@ -10,6 +10,12 @@
 extern "C" {
 #endif
 
+typedef struct OndeMsg
+{
+	int port;
+	int msg;
+	void* ptr;
+}OndeMsg;
 //Chaque touche et bouton
 typedef struct sn_Key
 {
@@ -27,6 +33,8 @@ typedef struct sn_Interface
 	double delta_time;	//temps lissé par intégration
 	double fps;			
 	
+	uint32_t count_msg;
+	OndeMsg message[16];
 	sn_Key Keys[256];
 	sn_Key MouseBt[5];
 	short wheelDelta;
@@ -62,6 +70,8 @@ typedef struct sn_Interface
 
 sn_Interface *mg_tick(void);
 sn_Interface *mg_get(void);
+void PostMsg(int port, int msg, void* ptr);
+OndeMsg *GetMsg(unsigned long *pcount_msg, OndeMsg *pmessage);
 
 #ifdef SN_INTERFACE_H_IMPL_WIN32_SINGLETON
 static sn_Interface sn_interface;
@@ -112,6 +122,22 @@ void sn_interface_Wmousemove(sn_Interface* ifc) {
     // 2. Application de l'aspect ratio pour que X et Y soient isométriques (pas d'étirement)
     ifc->wfX = ndcX * ifc->aspectratio;
     ifc->wfY = ndcY;
+}
+
+void PostMsg(int port, int msg, void* ptr)
+{
+	sn_interface.message[sn_interface.count_msg].port = port;
+	sn_interface.message[sn_interface.count_msg].msg = msg;
+	sn_interface.message[sn_interface.count_msg++].ptr = ptr;
+	if(sn_interface.count_msg > 15)sn_interface.count_msg = 0;
+}
+
+OndeMsg * GetMsg(unsigned long *pcount_msg, OndeMsg *pmessage)
+{
+	if(*pcount_msg == sn_interface.count_msg)return 0;
+	(*pmessage) = sn_interface.message[(*pcount_msg)++];
+	if((*pcount_msg)> 15)(*pcount_msg) = 0;
+	return pmessage;
 }
 
 void sn_interface_size(sn_Interface* ifc,unsigned short Width,unsigned short Height){

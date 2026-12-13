@@ -269,20 +269,20 @@ bool mg_mesh_load_gltf(mg_gpu_heap* heap, const char* path, mg_mesh* outMesh) {
 #include <ktx.h>
 #include <ktxvulkan.h>
 
-/*bool mg_scene_upload_textures(
+/*bool mg_scene_upload_cpu_textures(
     mg_gpu_heap* textureHeap,     // Ton v->vramTextureHeap (DEVICE_LOCAL)
     mg_gpu_heap* uploadHeap,      // Ton v->uploadHeap (HOST_VISIBLE, 16 Mo)
     VkQueue transferQueue,
     VkCommandPool cmdPool,
     const mg_loaded_scene* scene,
-    mg_texture** outTextures      // Tableau alloué de scene->textureCount mg_texture
+    mg_texture** outTextures      // Tableau alloué de scene->cpu_textureCount mg_texture
 ) {
     if (!textureHeap || !uploadHeap || !scene || !outTextures) return false;
     *outTextures = NULL;
 
-    if (scene->textureCount == 0) return true;
+    if (scene->cpu_textureCount == 0) return true;
 
-    mg_texture* gpuTextures = calloc(scene->textureCount, sizeof(mg_texture));
+    mg_texture* gpuTextures = calloc(scene->cpu_textureCount, sizeof(mg_texture));
     if (!gpuTextures) return false;
 
     VkDevice device = textureHeap->device;
@@ -315,8 +315,8 @@ bool mg_mesh_load_gltf(mg_gpu_heap* heap, const char* path, mg_mesh* outMesh) {
     VkDeviceSize stagingCursor = 0;
     bool isRecording = false;
 
-    for (uint32_t i = 0; i < scene->textureCount; i++) {
-        const mg_cpu_texture* src = &scene->textures[i];
+    for (uint32_t i = 0; i < scene->cpu_textureCount; i++) {
+        const mg_cpu_texture* src = &scene->cpu_textures[i];
         if (!src->isValid || !src->pixels || src->dataSize == 0) continue;
 
         // Alignement strict requis par Vulkan pour vkCmdCopyBufferToImage (multiple de 4 ou texel block)
@@ -481,15 +481,15 @@ bool mg_scene_upload_textures(
     VkQueue transferQueue,
     VkCommandPool cmdPool,
     const mg_loaded_scene* scene,
-    mg_texture** outTextures,      // Tableau alloué de scene->textureCount mg_texture
+    mg_texture** outTextures,      // Tableau alloué de scene->cpu_textureCount mg_texture
     uint32_t* countTextures
 ) {
     if (!textureHeap || !uploadHeap || !scene || !outTextures) return false;
     *outTextures = NULL;
 
-    if (scene->textureCount == 0) return true;
+    if (scene->cpu_textureCount == 0) return true;
 
-    mg_texture* gpuTextures = calloc(scene->textureCount, sizeof(mg_texture));
+    mg_texture* gpuTextures = calloc(scene->cpu_textureCount, sizeof(mg_texture));
     if (!gpuTextures) return false;
 
     VkDevice device = textureHeap->device;
@@ -525,9 +525,9 @@ bool mg_scene_upload_textures(
     VkDeviceSize stagingCursor = 0;
     bool isRecording = false;
     bool success = true;
-    *countTextures = scene->textureCount;
-    for (uint32_t i = 0; i < scene->textureCount; i++) {
-        const mg_cpu_texture* src = &scene->textures[i];
+    *countTextures = scene->cpu_textureCount;
+    for (uint32_t i = 0; i < scene->cpu_textureCount; i++) {
+        const mg_cpu_texture* src = &scene->cpu_textures[i];
         if (!src->isValid || !src->pixels || src->dataSize == 0) continue;
 
         // Sécurité : si malgré tout une texture dépasse uploadHeap->capacity
@@ -914,17 +914,17 @@ size_t mg_ktx_get_mip_offset(mg_ktx_handle handle, uint32_t mipLevel) {
     return (size_t)offset;
 }
 
-// Libère toute la RAM CPU des textures KTX une fois l'upload GPU terminé
+// Libère toute la RAM CPU des cpu_textures KTX une fois l'upload GPU terminé
 void mg_scene_free_cpu_textures(mg_loaded_scene* scene) {
-    if (!scene || !scene->textures) return;
-    for (uint32_t i = 0; i < scene->textureCount; i++) {
-        if (scene->textures[i].handle) {
-            ktxTexture_Destroy((ktxTexture*)scene->textures[i].handle);
+    if (!scene || !scene->cpu_textures) return;
+    for (uint32_t i = 0; i < scene->cpu_textureCount; i++) {
+        if (scene->cpu_textures[i].handle) {
+            ktxTexture_Destroy((ktxTexture*)scene->cpu_textures[i].handle);
         }
     }
-    free(scene->textures);
-    scene->textures = NULL;
-    scene->textureCount = 0;
+    free(scene->cpu_textures);
+    scene->cpu_textures = NULL;
+    scene->cpu_textureCount = 0;
 }
 
 bool mg_mesh_load_scene(mg_gpu_heap* heap, const char* path, mg_scene_part** outParts, uint32_t* outPartCount) {
@@ -1026,25 +1026,25 @@ bool mg_mesh_load_scene(mg_gpu_heap* heap, const char* path, mg_scene_part** out
 
 void mg_scene_free_cpu_data(mg_loaded_scene* scene) {
     if (!scene) return;
-    if (scene->textures) {
-        for (uint32_t i = 0; i < scene->textureCount; i++) {
-            if (scene->textures[i].handle) {
-                ktxTexture_Destroy((ktxTexture*)scene->textures[i].handle);
+    if (scene->cpu_textures) {
+        for (uint32_t i = 0; i < scene->cpu_textureCount; i++) {
+            if (scene->cpu_textures[i].handle) {
+                ktxTexture_Destroy((ktxTexture*)scene->cpu_textures[i].handle);
             }
             else 
-            if (scene->textures[i].pixels) free((void*)scene->textures[i].pixels);
+            if (scene->cpu_textures[i].pixels) free((void*)scene->cpu_textures[i].pixels);
         }
-        free(scene->textures);
-        scene->textures = NULL;
-        scene->textureCount = 0;
+        free(scene->cpu_textures);
+        scene->cpu_textures = NULL;
+        scene->cpu_textureCount = 0;
     }
 }
 
 void mg_scene_free_materials_data(mg_loaded_scene* scene) {
-     if (scene->materials) {
-        free(scene->materials);
-        scene->materials = NULL;
-        scene->materialCount = 0;
+     if (scene->cpu_materials) {
+        free(scene->cpu_materials);
+        scene->cpu_materials = NULL;
+        scene->cpu_materialCount = 0;
     }
 }
 
@@ -1066,7 +1066,7 @@ int mg_compare_part_by_material(const void* a, const void* b) {
 }
 
 // À appeler une fois à la fin de ton chargement :
-void mg_parts_materials_sort(mg_scene_part** parts, uint32_t count) {
+void mg_parts_cpu_materials_sort(mg_scene_part** parts, uint32_t count) {
     if (count > 1) {
         qsort((*parts), count, sizeof(mg_scene_part), mg_compare_part_by_material);
     }
@@ -1094,9 +1094,9 @@ bool mg_scene_load(mg_gpu_heap* bufferHeap, const char* path, mg_loaded_scene* o
         if (len < sizeof(baseDir)) memcpy(baseDir, path, len);
     }
 
-    outScene->textureCount = (uint32_t)data->textures_count;
-    if (outScene->textureCount > 0) {
-        outScene->textures = calloc(outScene->textureCount, sizeof(mg_cpu_texture));
+    outScene->cpu_textureCount = (uint32_t)data->textures_count;
+    if (outScene->cpu_textureCount > 0) {
+        outScene->cpu_textures = calloc(outScene->cpu_textureCount, sizeof(mg_cpu_texture));
         for (cgltf_size t = 0; t < data->textures_count; t++) {
             cgltf_texture* tex = &data->textures[t];
             cgltf_image* img = tex->basisu_image ? tex->basisu_image : tex->image;
@@ -1125,7 +1125,7 @@ bool mg_scene_load(mg_gpu_heap* bufferHeap, const char* path, mg_loaded_scene* o
                 if (!isSRGB && fmt == VK_FORMAT_BC7_SRGB_BLOCK) fmt = VK_FORMAT_BC7_UNORM_BLOCK;
                 if (isSRGB && fmt == VK_FORMAT_BC7_UNORM_BLOCK) fmt = VK_FORMAT_BC7_SRGB_BLOCK;
 
-                mg_cpu_texture* dst = &outScene->textures[t];
+                mg_cpu_texture* dst = &outScene->cpu_textures[t];
                 dst->handle    = (mg_ktx_handle)kTex;
                 dst->format    = fmt;
                 dst->width     = kTex->baseWidth;
@@ -1141,7 +1141,7 @@ bool mg_scene_load(mg_gpu_heap* bufferHeap, const char* path, mg_loaded_scene* o
                     int w = 0, h = 0, channels = 0;
                     uint8_t* pixels = stbi_load(fullPath, &w, &h, &channels, STBI_rgb_alpha);
                     if (pixels) {
-                        mg_cpu_texture* dst = &outScene->textures[t];
+                        mg_cpu_texture* dst = &outScene->cpu_textures[t];
                         dst->handle    = NULL;
                         dst->width     = (uint32_t)w;
                         dst->height    = (uint32_t)h;
@@ -1160,12 +1160,12 @@ bool mg_scene_load(mg_gpu_heap* bufferHeap, const char* path, mg_loaded_scene* o
     }
 
     // --- B. EXTRACTION DES MATÉRIAUX ---
-    outScene->materialCount = (uint32_t)data->materials_count;
-    if (outScene->materialCount > 0) {
-        outScene->materials = calloc(outScene->materialCount, sizeof(mg_cpu_material));
+    outScene->cpu_materialCount = (uint32_t)data->materials_count;
+    if (outScene->cpu_materialCount > 0) {
+        outScene->cpu_materials = calloc(outScene->cpu_materialCount, sizeof(mg_cpu_material));
         for (cgltf_size m = 0; m < data->materials_count; m++) {
             cgltf_material* src = &data->materials[m];
-            mg_cpu_material* dst = &outScene->materials[m];
+            mg_cpu_material* dst = &outScene->cpu_materials[m];
 
             if (src->name) strncpy(dst->name, src->name, sizeof(dst->name) - 1);
             else snprintf(dst->name, sizeof(dst->name), "Material_%zu", m);
@@ -1202,13 +1202,6 @@ bool mg_scene_load(mg_gpu_heap* bufferHeap, const char* path, mg_loaded_scene* o
             if (src->normal_texture.texture) {
                 dst->normalTexIndex = (int32_t)(src->normal_texture.texture - data->textures);
             }
-            printf("[MAT %zu] '%s' -> baseColorTex=%d | normalTex=%d | ormTex=%d | color=(%.2f, %.2f, %.2f)\n",
-            m,
-            src->name ? src->name : "sans_nom",
-            dst->baseColorTexIndex,
-            dst->normalTexIndex,
-            dst->ormTexIndex,
-            dst->baseColorFactor[0], dst->baseColorFactor[1], dst->baseColorFactor[2]);
         }
     }
 
@@ -1255,14 +1248,8 @@ bool mg_scene_load(mg_gpu_heap* bufferHeap, const char* path, mg_loaded_scene* o
             cgltf_primitive* prim = &node->mesh->primitives[p];
             cgltf_accessor *posAcc = NULL, *normAcc = NULL, *uvAcc = NULL;
 
-            if (!prim->material) {
-                printf("[PRIM SANS MATERIAU] part %u (vertices=%zu)\n", n, prim->attributes[0].data->count);
-                }
             for (cgltf_size a = 0; a < prim->attributes_count; a++) {
-                 printf("[PRIM] Utilise TEXCOORD_%d (mat='%s')\n",
-               prim->attributes[a].index,
-               prim->material && prim->material->name ? prim->material->name : "none");
-               
+            
             cgltf_attribute* attr = &prim->attributes[a];
                 if (attr->type == cgltf_attribute_type_position) posAcc = attr->data;
                 if (attr->type == cgltf_attribute_type_normal)   normAcc = attr->data;
@@ -1323,8 +1310,8 @@ bool mg_scene_load(mg_gpu_heap* bufferHeap, const char* path, mg_loaded_scene* o
     outScene->parts_opaque = parts_opaque;
     outScene->parts_transparent = parts_transparent;
 
-    mg_parts_materials_sort(&outScene->parts_opaque,outScene->partCount0);
-    mg_parts_materials_sort(&outScene->parts_transparent,outScene->partCount1);
+    mg_parts_cpu_materials_sort(&outScene->parts_opaque,outScene->partCount0);
+    mg_parts_cpu_materials_sort(&outScene->parts_transparent,outScene->partCount1);
    
     return (outScene->partCount0 > 0);
 }

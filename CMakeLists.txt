@@ -51,7 +51,6 @@ add_executable(${PROJECT_NAME}
     mg_pipeline.c
     mg_material.c
     mg_mesh.c
-    mg_pga.c 
     mg_gui.cpp
     mg_voxel3d.c
 )

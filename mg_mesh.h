@@ -3,6 +3,7 @@
 
 #include "mg_gpu_heap.h"
 #include "mg_pipeline.h"
+#include "mg_material.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -71,12 +72,17 @@ typedef struct {
     uint32_t partCount0;
     mg_scene_part* parts_transparent;
     uint32_t partCount1;
+    
+    mg_texture* sponzaTextures;
+    uint32_t sponzaTexturesCount;
+    mg_material* sponzaMaterials;
+    uint32_t sponzaMaterialCount;
 
-    mg_cpu_material* materials;
-    uint32_t materialCount;
+    mg_cpu_material* cpu_materials;
+    uint32_t cpu_materialCount;
 
-    mg_cpu_texture* textures;
-    uint32_t textureCount;
+    mg_cpu_texture* cpu_textures;
+    uint32_t cpu_textureCount;
     
     VkDeviceSize totalTextureBytes;
 } mg_loaded_scene;

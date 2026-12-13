@@ -1,12 +1,20 @@
+#ifndef MG_VULKAN_H
+#define MG_VULKAN_H
 // mg_vulkan.h
 #include <vulkan/vulkan.h>
-#include "mg_gpu_heap.h"
+
 #include "mg_layout.h"
-#include "mg_pipeline.h"
 #include "mg_material.h"
+#include "mg_pipeline.h"
+#include "mg_voxel3d.h"
+#include "mg_gpu_heap.h"
+
 #include "mg_mesh.h"
 #include "mg_pga.h"
-
+#include "mg_gui.h"
+#include "mg_interface.h"
+#include "mg_frame_ring.h"
+#include "mg_ram.h"
 
 #if !defined(__cplusplus) && (!defined(__STDC_VERSION__) || __STDC_VERSION__ < 202311L)
     #define nullptr ((void*)0)
@@ -30,7 +38,7 @@ typedef struct {
 } mg_frame_data;
 
 enum {
-    PIPELINE_TV,
+    PIPELINE_TV = 0,
     PIPELINE_GRID,
     PIPELINE_ALPHA,
     PIPELINE_SHADOWMAP,
@@ -40,7 +48,11 @@ enum {
     PIPELINE_VOXELIZE,
 };
 
+struct mg_voxel_radiance;
+
 typedef struct {
+    uint32_t            FrameCounter;
+    
     VkInstance          instance;
     VkSurfaceKHR        surface;
     VkPhysicalDevice    carte_graphique;
@@ -83,49 +95,32 @@ typedef struct {
     mg_texture defaultWhiteTex;
     mg_texture defaultNormalTex;
     mg_texture defaultOrmTex;
-    mg_texture* sponzaTextures;
-    uint32_t sponzaTexturesCount;
-    mg_material* sponzaMaterials;
-    uint32_t sponzaMaterialCount;
+    
     mg_gpu_heap         sponzaTextureHeap; 
   
         // Champs à garder en mémoire :
     // Champs à garder en mémoire :
-    mg_gpu_heap             depthHeap;
+    //mg_gpu_heap             depthHeap;
     mg_gpu_heap             meshHeap;
     mg_texture              depthTex;
+    
+    
     mg_mesh                 cubeMesh;
     mg_pipeline_signature   sig3D;
-    mg_pipeline_signature   sigVoxelize;
+    
     VkPipeline              pipe3D;
     
-    VkPipelineLayout        voxelGraphicPipeLayout;
-    VkPipelineLayout        voxelComputePipeLayout;
-
-    VkDescriptorSetLayout   voxelComputeSetLayout;
-    VkDescriptorSetLayout   voxelGraphicSetLayout;
-    VkDescriptorSetLayout   voxelizeSetLayouts[3];
+    
         
     mg_set_layout           sets[16];
-    VkDescriptorSet         globalSet3D;
+    VkDescriptorSet         globalSet;
     VkDescriptorSet         shadowSets[2];
-    VkDescriptorSet         voxelizeWriteSet;
-    VkDescriptorSet         voxelBounceSet[2];
-    VkDescriptorSet         voxelMipSets[2][7];
 
     mg_material             cubeMaterial;
     mg_pga_camera           cam3D;
 
-    mg_texture              voxelDirectLight;
-    mg_texture              voxelAlbedo; 
-    mg_texture              voxelNormal;
-    mg_texture              voxelRadiance[2];
-    mg_loaded_scene sponza;
-    
-    mg_scene_part*  sponzaParts;
-    uint32_t        sponzaCount;
-    uint32_t        FrameCounter;
-
+    mg_loaded_scene         sponza;
+    mg_voxel_radiance       voxelRadiance;
 } mg_vulkan;
 
 typedef struct {
@@ -190,6 +185,8 @@ bool mg_vram_create_texture(mg_vulkan* v, const void* rgbaPixels, uint32_t width
 
 void mg_frames_create(mg_vulkan* v);
 void mg_frames_destroy(mg_vulkan* v);
+
+#endif
 
 
 
