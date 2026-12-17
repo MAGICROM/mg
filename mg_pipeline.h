@@ -17,6 +17,54 @@ typedef enum {
     MG_PIPE_PRESET_WIREFRAME   // Debug 3D/2D : affichage en fil de fer (PolygonMode LINE)
 } mg_pipeline_preset;
 
+enum mg_created{
+    MG_VALID_PIPELINE   = 0x0001, //ça veut dire que à cet index là et bien le chose
+    MG_VALID_LAYOUT     = 0x0002, //il a été bel et bien été créé en bon et du forme
+    MG_VALID_SETLAYOUT  = 0x0004, //on va tout stocker quelque part dans
+    MG_VALID_SET        = 0x0008, //mg_pipeline.c
+};
+
+void                mg_pipe_new(VkFormat color,VkFormat depth);
+void                mg_pipe_decl_vertex(VkVertexInputBindingDescription* pvert,
+                                        VkVertexInputAttributeDescription* descs, 
+                                        uint32_t n );
+void                mg_pipe_decl_io_clr(void);
+void                mg_pipe_decl_io(uint32_t set, uint32_t bind,VkDescriptorType type,VkShaderStageFlags flags);
+void                mg_pipe_decl_io_array(uint32_t set, uint32_t bind, uint32_t num, VkDescriptorType type, VkShaderStageFlags flags);
+void                mg_pipe_depth_test(VkBool32 test,VkBool32 write);
+void                mg_pipe_blend(VkBool32 doit);
+void                mg_pipe_cull(VkCullModeFlags flags);
+VkPipelineLayout    mg_layout();
+VkPipelineLayout    mg_pipe_layout(uint32_t pushConstantBytes,VkShaderStageFlags pushStages);
+VkPipeline          mg_pipe_create_src(const char *vertsrc,const char *fragsrc);
+VkPipeline          mg_pipe_create(VkShaderModule vert,VkShaderModule frag);
+VkDescriptorSet     mg_pipe_set_ubo(uint32_t set,uint32_t binding,VkDescriptorPool descriptorPool,VkBuffer buffer,VkDeviceSize size);
+VkDescriptorSetLayout mg_descriptor_layout(uint32_t n);
+
+
+/*
+mg_pipeline* pPipe =  mg_pipe_new(sc->swapchainFormat,VK_FORMAT_D32_SFLOAT);
+mg_pipe_decl_vertex(vAttrs,3);
+
+mg_pipe_decl_io_clr(void);
+
+mg_pipe_decl_io(0, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT);
+mg_pipe_decl_io(1, 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_SHADER_STAGE_FRAGMENT_BIT);
+mg_pipe_decl_io(1, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_SHADER_STAGE_FRAGMENT_BIT);
+mg_pipe_decl_io(1, 2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_SHADER_STAGE_FRAGMENT_BIT);
+mg_pipe_decl_io(2, 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_SHADER_STAGE_FRAGMENT_BIT);
+mg_pipe_decl_io(2, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_SHADER_STAGE_FRAGMENT_BIT);
+
+mg_pipe_layout(pPipe,sizeof(mg_object_push_constants),VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT);
+
+VkShaderModule vertMod = mg_shader_load_and_compile("shaders/sponza.vert",shaderc_vertex_shader);
+VkShaderModule fragMod = mg_shader_load_and_compile("shaders/sponza.frag",shaderc_fragment_shader);
+v->pipelines[PIPELINE_FINAL] = mg_pipe_create(pPipe,vertMod,fragMod);
+mg_pipe_alpha();
+v->pipelines[PIPELINE_ALPHA] = mg_pipe_create(pPipe,vertMod,fragMod);
+vkDestroyShaderModule(v->device, vertMod, NULL);
+vkDestroyShaderModule(v->device, fragMod, NULL);
+*/
 typedef struct {
     // 0. Profil de base optionnel (0 = MG_PIPE_PRESET_CUSTOM)
     mg_pipeline_preset preset;

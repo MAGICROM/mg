@@ -20,7 +20,7 @@
     #define nullptr ((void*)0)
 #endif
 
-typedef enum {
+typedef enum hot_shader{
     PIPELINE_NONE = 0,
     PIPELINE_USED,
     PIPELINE_LIST_MODIFIED
@@ -30,14 +30,14 @@ typedef enum {
 // STRUCTURES
 // ============================================================================
 
-typedef struct {
+typedef struct mg_frame_data{
     VkCommandBuffer commandBuffer; // Alloué depuis v->commandPool (géré par le driver)
     VkSemaphore imageAvailableSem; // Objet de synchro driver
     VkFence inFlightFence;         // Objet de synchro driver
     plState pipeline_state;
 } mg_frame_data;
 
-enum {
+enum pipeline_entity{
     PIPELINE_TV = 0,
     PIPELINE_GRID,
     PIPELINE_ALPHA,
@@ -46,11 +46,12 @@ enum {
     PIPELINE_MIPMAP_VOXEL,
     PIPELINE_COMPUTE_VOXEL,
     PIPELINE_VOXELIZE,
+    PIPELINE_FINAL
 };
 
 struct mg_voxel_radiance;
 
-typedef struct {
+typedef struct mg_vulkan_instance{
     uint32_t            FrameCounter;
     
     VkInstance          instance;
@@ -63,67 +64,55 @@ typedef struct {
     uint32_t            graphicsQueueFamily; // Sauvegarde familyIndex lors de mg_init_device_and_pool
     VkDescriptorPool    imguiPool;   // Pool dédié à ImGui
     VkDescriptorPool    descriptorPool; //Pool du moteur
+
+    //Mémoire
     mg_gpu_heap         swapchainDepthHeap;  
     mg_gpu_heap         vramHeap;
     mg_gpu_heap         stagingLoadHeap;
+    mg_gpu_heap         vramBufferHeap;
+    mg_gpu_heap         vramTextureHeap;
+    mg_gpu_heap         uploadHeap;
+    mg_gpu_heap         sponzaTextureHeap; 
+    mg_gpu_heap         meshHeap;
+    mg_frame_ring       frameRing;
 
     mg_frame_data       frames[MAX_FRAMES_IN_FLIGHT];
     uint32_t            currentFrame;
     
+    mg_shader_layout    tvLayout;
+    
+    mg_set_layout       sets[16];
     VkPipeline          pipelines[16]; //[]
     VkPipeline          dead_pipeline;
-    char err[1024];
-    
+    VkDescriptorSet     globalSet;
+    VkDescriptorSet     shadowSets[2];
+    mg_pipeline_signature   sig3D;
+
     //TV Test
-    
-    char                liveFragSource[32768];// (le texte édité dans ImGui)
-    char                liveShaderError[2048];// (le log d'erreur shaderc affiché sous l'éditeur)
-    bool                pendingShaderReload;
-    
     VkImage             tvImage;
     VkImageView         tvImageView;
     VkSampler           tvSampler;
-   
-    mg_gpu_heap         vramBufferHeap;
-    mg_gpu_heap         vramTextureHeap;
-    mg_gpu_heap         uploadHeap;
-    mg_frame_ring       frameRing;
-    mg_shader_layout    tvLayout;
-
+    
+    //HOT ShadeR
+    char    err[1024];
+    char    liveFragSource[32768];// (le texte édité dans ImGui)
+    char    liveShaderError[2048];// (le log d'erreur shaderc affiché sous l'éditeur)
+    bool    pendingShaderReload;
     //3d Cube
-
+    mg_texture depthTex;
     mg_texture defaultWhiteTex;
     mg_texture defaultNormalTex;
     mg_texture defaultOrmTex;
-    
-    mg_gpu_heap         sponzaTextureHeap; 
-  
-        // Champs à garder en mémoire :
-    // Champs à garder en mémoire :
-    //mg_gpu_heap             depthHeap;
-    mg_gpu_heap             meshHeap;
-    mg_texture              depthTex;
-    
-    
+
     mg_mesh                 cubeMesh;
-    mg_pipeline_signature   sig3D;
-    
-    VkPipeline              pipe3D;
-    
-    
-        
-    mg_set_layout           sets[16];
-    VkDescriptorSet         globalSet;
-    VkDescriptorSet         shadowSets[2];
-
     mg_material             cubeMaterial;
+    
     mg_pga_camera           cam3D;
-
     mg_loaded_scene         sponza;
     mg_voxel_radiance       voxelRadiance;
 } mg_vulkan;
 
-typedef struct {
+typedef struct mg_swapchain_instance{
     VkDevice            device;
     VkSwapchainKHR      swapchain;
     VkExtent2D          swapchainExtent;
@@ -144,12 +133,12 @@ typedef struct {
     VkSemaphore*        renderFinishedSems;
 } mg_swapchain;
 
-typedef struct {
+typedef struct BufferCopyContexte{
     VkBuffer src, dst;
     VkDeviceSize size;
 } BufferCopyCtx;
 
-typedef struct {
+typedef struct ImageCopyContexte{
     VkBuffer srcBuffer;
     VkImage dstImage;
     uint32_t width, height;

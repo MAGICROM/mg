@@ -25,6 +25,10 @@ mg_vulkan* mg_get_vulkan(void) {
     return &Vvulkan_Static;
 }
 
+VkDevice mg_get_device(void) {
+    return Vvulkan_Static.device;
+}
+
 //Un pour pointer sur la swapchain qui contient les frames
 mg_swapchain Vswapchain_Static;
 mg_swapchain* mg_get_swapchain(void) {
@@ -884,24 +888,17 @@ void mg_vulkan_ending(void)
 
 sn_Interface *pinterface;
 
-typedef struct {
+typedef struct QuadPushConstants{
     float pos[2];   // wfX, wfY
     float scale[2]; // aspectH, aspectV
 } QuadPushConstants;
 
-typedef struct {
+typedef struct ObjectPushConstants{
     float model[16];    // offset 0  (64 octets) -> mat4 model
     float color[4];     // offset 64 (16 octets) -> vec4 color
     float params[8];    // offset 80 (32 octets) -> float params[8]
     float extra[4];     // offset 112 (16 octets) -> vec4 extra
 } ObjectPushConstants;  // Total : 128 octets exacts
-
-typedef struct {
-    VkDescriptorSetLayout descSetLayout;
-    VkDescriptorSet descSet;
-    VkPipelineLayout pipelineLayout;
-    VkPipeline pipeline;
-} mg_quad_pipeline;
 
 bool mg_init_3d_demo(mg_vulkan* v, mg_swapchain* sc);
 void mg_tv_init(mg_vulkan* v, VkFormat swapchainFormat) {
@@ -1164,7 +1161,7 @@ VkShaderModule mg_shader_load(const char *path,shaderc_shader_kind kind) {
             { .binding = 2, .type = MG_SLOT_TEXTURE_2D, .imageView = ormTex->view,  .sampler = ormTex->sampler }
         };
 
-        mg_material_create(v->device, v->imguiPool, cpuMat->name, v->pipe3D, &v->sig3D, matWrites, 3, &v->sponzaMaterials[m]);
+        mg_material_create(v->device, v->imguiPool, cpuMat->name, v->pipelines[PIPELINE_FINAL], &v->sig3D, matWrites, 3, &v->sponzaMaterials[m]);
     }
 
         // 5. Libérer la RAM CPU des KTX et matériaux temporaires
@@ -1213,7 +1210,7 @@ VkShaderModule mg_shader_load(const char *path,shaderc_shader_kind kind) {
         .vertexAttributes = vAttrs,
         .vertexAttributeCount = 3
     };
-    v->pipe3D = mg_pipeline_create(v->device, &pipeDesc);
+    v->pipelines[PIPELINE_FINAL] = mg_pipeline_create(v->device, &pipeDesc);
     vkDestroyShaderModule(v->device, vertMod, NULL);
     vkDestroyShaderModule(v->device, fragMod, NULL);
 
@@ -1222,7 +1219,7 @@ VkShaderModule mg_shader_load(const char *path,shaderc_shader_kind kind) {
         .binding = 0, .type = MG_SLOT_TEXTURE_2D,
         .imageView = v->tvImageView, .sampler = v->tvSampler // Adapte avec les noms exacts de ta vue/sampler TV
     };
-    mg_material_create(v->device, v->imguiPool, "CubeMire", v->pipe3D, &v->sig3D, &matWrite, 1, &v->cubeMaterial);
+    mg_material_create(v->device, v->imguiPool, "CubeMire", v->pipelines[PIPELINE_FINAL], &v->sig3D, &matWrite, 1, &v->cubeMaterial);
 
     VkShaderModule gridVertMod = mg_shader_load("shaders/grid.vert", shaderc_vertex_shader);
     VkShaderModule gridFragMod = mg_shader_load("shaders/grid.frag", shaderc_fragment_shader);
@@ -1250,7 +1247,7 @@ VkShaderModule mg_shader_load(const char *path,shaderc_shader_kind kind) {
 
     return true;
 }*/
-VkShaderModule mg_shader_load_and_compile(const char* filepath, shaderc_shader_kind kind) {
+/*VkShaderModule mg_shader_load_and_compile(const char* filepath, shaderc_shader_kind kind) {
     char srcVert[32768], err[1024];
     mg_load_shader_source(filepath, srcVert, sizeof(srcVert));
     mg_vulkan *v = mg_get_vulkan();
@@ -1258,7 +1255,7 @@ VkShaderModule mg_shader_load_and_compile(const char* filepath, shaderc_shader_k
     if(vertMod)return vertMod;
     if (vertMod == VK_NULL_HANDLE) printf("ERREUR COMPILATION SHADER \"%s\": %s\n",filepath, err);
     exit(1);
-}
+}*/
 
 void mg_trigger_shader_compile(mg_vulkan* v,uint32_t pslot) {
     
@@ -1336,7 +1333,7 @@ cmd_voxel_barrier(cmd, v->tvImage, 0, 1,
 
 bool mg_init_3d_demo(mg_vulkan* v, mg_swapchain* sc) {
     
-
+            mg_pga_camera_init(&v->cam3D, 0.0f, 0.5f, 2.5f);
             // 1. VkImage Depth 2048x2048 (écrite par la shadow pass, lue par le fragment shader)
             VkImageCreateInfo shadowImgInfo = {
                 .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
@@ -1380,11 +1377,57 @@ bool mg_init_3d_demo(mg_vulkan* v, mg_swapchain* sc) {
             };
             vkCreateSampler(v->device, &shadowSamplerInfo, NULL, &sc->shadowSampler);
 
-    mg_pga_camera_init(&v->cam3D, 0.0f, 0.5f, 2.5f);
+#define TEST_MG    
+#ifdef TEST_MG
+    VkVertexInputBindingDescription vBind;
+    VkVertexInputAttributeDescription vAttrs[3];
+    mg_vertex_3d_get_layout(&vBind, vAttrs);
+    mg_pipe_decl_vertex(&vBind,vAttrs,3);
+    
+    mg_pipe_new(sc->swapchainFormat,VK_FORMAT_D32_SFLOAT);
+    mg_pipe_depth_test(VK_TRUE,VK_TRUE);
+    
+    mg_pipe_decl_io_clr();
+    mg_pipe_decl_io(0, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT);
+    
+    mg_pipe_decl_io(1, 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_SHADER_STAGE_FRAGMENT_BIT);
+    mg_pipe_decl_io(1, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_SHADER_STAGE_FRAGMENT_BIT);
+    mg_pipe_decl_io(1, 2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_SHADER_STAGE_FRAGMENT_BIT);
+    
+    mg_pipe_decl_io(2, 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_SHADER_STAGE_FRAGMENT_BIT);
+    mg_pipe_decl_io(2, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_SHADER_STAGE_FRAGMENT_BIT);
+    
+    mg_pipe_layout(sizeof(mg_object_push_constants),VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT);
+    
+    VkShaderModule vertMod = mg_shader_load("shaders/sponza.vert",shaderc_vertex_shader);
+    VkShaderModule fragMod = mg_shader_load("shaders/sponza.frag",shaderc_fragment_shader);
+    
+    v->pipelines[PIPELINE_FINAL] = mg_pipe_create(vertMod,fragMod);
+    mg_pipe_blend(VK_TRUE);
+    v->pipelines[PIPELINE_ALPHA] = mg_pipe_create(vertMod,fragMod);
+    
+    vkDestroyShaderModule(v->device, vertMod, NULL);
+    vkDestroyShaderModule(v->device, fragMod, NULL);
 
+    v->sig3D.pipelineLayout = mg_layout();
+    
+    v->globalSet = mg_pipe_set_ubo(0,0,v->descriptorPool,v->frameRing.buffer,sizeof(mg_global_frame_ubo));
+    v->sets[0].handle = mg_descriptor_layout(0);
+    v->sets[1].handle = mg_descriptor_layout(1);
+    v->sets[2].handle = mg_descriptor_layout(2);
+    v->sig3D.sets[0].handle = mg_descriptor_layout(0);
+    v->sig3D.sets[1].handle = mg_descriptor_layout(1);
+    v->sig3D.sets[2].handle = mg_descriptor_layout(2);
+    v->sig3D.setCount = 3;
+
+    mg_pipe_decl_vertex(NULL,NULL,0);
+    mg_pipe_cull(VK_CULL_MODE_NONE);
+    v->pipelines[PIPELINE_GRID] = mg_pipe_create_src("shaders/grid.vert","shaders/grid.frag");
+#endif
     // =========================================================================
     // 1. SIGNATURE & LAYOUTS (En tout premier !)
     // =========================================================================
+#ifndef TEST_MG    
     mg_set_binding_desc set0Desc = { 
         .binding = 0, .type = MG_SLOT_DYNAMIC_UBO, 
         .stages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT 
@@ -1416,7 +1459,7 @@ bool mg_init_3d_demo(mg_vulkan* v, mg_swapchain* sc) {
     mg_binding_write globalWrite = { .binding = 0, .type = MG_SLOT_DYNAMIC_UBO, .range = sizeof(mg_global_frame_ubo) };
     v->globalSet = mg_descriptor_create(v->device, v->descriptorPool, &v->frameRing, v->sets, &globalWrite, 1);
     // Instancier Set 0 (Global UBO dynamique lié à v->frameRing)
-    
+#endif
     // =========================================================================
     // 2. PIPELINES (3D Opaque & Grille)
     // =========================================================================
@@ -1424,7 +1467,7 @@ bool mg_init_3d_demo(mg_vulkan* v, mg_swapchain* sc) {
     //PIPELINE DU MODELE
 
     char srcVert[32768], srcFrag[32768], err[1024];
-
+#ifndef TEST_MG    
     VkShaderModule vertMod = mg_shader_load_and_compile("shaders/sponza.vert",shaderc_vertex_shader);
     VkShaderModule fragMod = mg_shader_load_and_compile("shaders/sponza.frag",shaderc_fragment_shader);
 
@@ -1447,13 +1490,14 @@ bool mg_init_3d_demo(mg_vulkan* v, mg_swapchain* sc) {
         .vertexAttributeCount = 3,
         .shadowlike = false
     };
-    v->pipe3D = mg_pipeline_create(v->device, &pipeDesc,VK_NULL_HANDLE);
+    v->pipelines[PIPELINE_FINAL] = mg_pipeline_create(v->device, &pipeDesc,VK_NULL_HANDLE);
     pipeDesc.preset = MG_PIPE_PRESET_3D_ALPHA;
     v->pipelines[PIPELINE_ALPHA] = mg_pipeline_create(v->device, &pipeDesc,VK_NULL_HANDLE);
 
     vkDestroyShaderModule(v->device, vertMod, NULL);
     vkDestroyShaderModule(v->device, fragMod, NULL);
-
+#endif
+#ifndef TEST_MG    
     //PIPELINE DE LA GRILLE
 
     VkShaderModule gridVertMod = mg_shader_load("shaders/grid.vert", shaderc_vertex_shader);
@@ -1475,8 +1519,7 @@ bool mg_init_3d_demo(mg_vulkan* v, mg_swapchain* sc) {
     v->pipelines[PIPELINE_GRID] = mg_pipeline_create(v->device, &gridDesc,VK_NULL_HANDLE);
     vkDestroyShaderModule(v->device, gridVertMod, NULL);
     vkDestroyShaderModule(v->device, gridFragMod, NULL);
-
-    //PIPELINE DE LA SHADOW MAP
+#endif
 
     mg_load_shader_source("shaders/shadow.vert", srcVert, sizeof(srcVert));
     VkShaderModule shadowVertMod = mg_compile_glsl_module(v->device, srcVert, shaderc_vertex_shader, err, sizeof(err));
@@ -1501,8 +1544,8 @@ bool mg_init_3d_demo(mg_vulkan* v, mg_swapchain* sc) {
     vkDestroyShaderModule(v->device, shadowVertMod, NULL);
 
     //PIPELINE DE LA SHADOW MAP ALPHA
-    VkShaderModule shadowAlphaVert = mg_shader_load_and_compile("shaders/shadow_alpha.vert",shaderc_vertex_shader);
-    VkShaderModule shadowAlphaFrag = mg_shader_load_and_compile("shaders/shadow_alpha.frag",shaderc_fragment_shader);
+    VkShaderModule shadowAlphaVert = mg_shader_load("shaders/shadow_alpha.vert",shaderc_vertex_shader);
+    VkShaderModule shadowAlphaFrag = mg_shader_load("shaders/shadow_alpha.frag",shaderc_fragment_shader);
 
     mg_pipeline_desc shadowAlphaDesc = shadowPipeDesc;
         shadowAlphaDesc.cullMode   = VK_CULL_MODE_NONE; // Les feuilles projettent une ombre des deux côtés
@@ -1545,8 +1588,8 @@ bool mg_init_3d_demo(mg_vulkan* v, mg_swapchain* sc) {
     vkCreatePipelineLayout(v->device, &pipeLayoutInfo, NULL, &v->voxelRadiance.voxelComputePipeLayout);
 
     
-    VkShaderModule CompMipMapMod = mg_shader_load_and_compile("shaders/voxel_mipmap.comp",shaderc_compute_shader);
-    VkShaderModule CompVertMod = mg_shader_load_and_compile("shaders/voxel_bounce.comp",shaderc_compute_shader);
+    VkShaderModule CompMipMapMod = mg_shader_load("shaders/voxel_mipmap.comp",shaderc_compute_shader);
+    VkShaderModule CompVertMod = mg_shader_load("shaders/voxel_bounce.comp",shaderc_compute_shader);
     
    
     if (CompMipMapMod == VK_NULL_HANDLE) printf("[PIPELINE_COMPUTE_VOXEL] %s\n", err);
@@ -1689,6 +1732,7 @@ bool mg_init_3d_demo(mg_vulkan* v, mg_swapchain* sc) {
             { .binding = 1, .type = MG_SLOT_STORAGE_IMAGE, .stages = VK_SHADER_STAGE_FRAGMENT_BIT }, // voxelNormal
             { .binding = 2, .type = MG_SLOT_STORAGE_IMAGE, .stages = VK_SHADER_STAGE_FRAGMENT_BIT }  // voxelDirectLight
         };
+
         mg_create_set_layout(v->device, set3Descs, 3, &v->sets[3]);
 
         // Création de la signature du pipeline de voxelisation (réutilise Sets 0, 1, 2 existants + Set 3 !)
@@ -1829,7 +1873,7 @@ bool mg_init_3d_demo(mg_vulkan* v, mg_swapchain* sc) {
 
     
     // =========================================================================
-    // 4. MATÉRIAUX (Maintenant que v->pipe3D et v->sig3D sont prêts)
+    // 4. MATÉRIAUX (Maintenant que v->pipelines[PIPELINE_FINAL] et v->sig3D sont prêts)
     // =========================================================================
     
     // Matériau du cube/Suzanne (utilise les textures 1x1 par défaut pour Normal et ORM)
@@ -1838,7 +1882,7 @@ bool mg_init_3d_demo(mg_vulkan* v, mg_swapchain* sc) {
         { .binding = 1, .type = MG_SLOT_TEXTURE_2D, .imageView = v->defaultNormalTex.view, .sampler = v->defaultNormalTex.sampler },
         { .binding = 2, .type = MG_SLOT_TEXTURE_2D, .imageView = v->defaultOrmTex.view,    .sampler = v->defaultOrmTex.sampler }
     };
-    mg_material_create(v->device, v->descriptorPool, "CubeMire", v->pipe3D, &v->sig3D, cubeWrites, 3, &v->cubeMaterial);
+    mg_material_create(v->device, v->descriptorPool, "CubeMire", v->pipelines[PIPELINE_FINAL], &v->sig3D, cubeWrites, 3, &v->cubeMaterial);
 
     // Matériaux de Sponza
     v->sponza.sponzaMaterialCount = v->sponza.cpu_materialCount;
@@ -1860,7 +1904,7 @@ bool mg_init_3d_demo(mg_vulkan* v, mg_swapchain* sc) {
             { .binding = 2, .type = MG_SLOT_TEXTURE_2D, .imageView = ormTex->view,  .sampler = ormTex->sampler }
         };
 
-        mg_material_create(v->device, v->descriptorPool, cpuMat->name, v->pipe3D, &v->sig3D, matWrites, 3, &v->sponza.sponzaMaterials[m]);
+        mg_material_create(v->device, v->descriptorPool, cpuMat->name, v->pipelines[PIPELINE_FINAL], &v->sig3D, matWrites, 3, &v->sponza.sponzaMaterials[m]);
     }
 
     // 5. Nettoyage RAM CPU
@@ -1877,7 +1921,7 @@ bool mg_init_3d_demo(mg_vulkan* v, mg_swapchain* sc) {
     printf("PIPELINE_MIPMAP_VOXEL       : %p\n", (void*)v->pipelines[PIPELINE_MIPMAP_VOXEL]);
     printf("PIPELINE_COMPUTE_VOXEL      : %p\n", (void*)v->pipelines[PIPELINE_COMPUTE_VOXEL]);
     printf("PIPELINE_VOXELIZE           : %p\n", (void*)v->pipelines[PIPELINE_VOXELIZE]);
-    printf("pipe3D                      : %p\n", (void*)v->pipe3D);
+    printf("pipelines[PIPELINE_FINAL]                      : %p\n", (void*)v->pipelines[PIPELINE_FINAL]);
 
     return true;
 }
@@ -1992,9 +2036,9 @@ void mg_destroy_3d_demo(mg_vulkan* v) {
     if (Vswapchain_Static.shadowImage != VK_NULL_HANDLE)     vkDestroyImage(v->device, Vswapchain_Static.shadowImage, NULL);
     
     // 2. Détruire le Pipeline 3D
-    if (v->pipe3D != VK_NULL_HANDLE) {
-        vkDestroyPipeline(v->device, v->pipe3D, NULL);
-        v->pipe3D = VK_NULL_HANDLE;
+    if (v->pipelines[PIPELINE_FINAL] != VK_NULL_HANDLE) {
+        vkDestroyPipeline(v->device, v->pipelines[PIPELINE_FINAL], NULL);
+        v->pipelines[PIPELINE_FINAL] = VK_NULL_HANDLE;
     }
     
     if (v->pipelines[PIPELINE_GRID] != VK_NULL_HANDLE) {
@@ -2029,11 +2073,6 @@ void mg_destroy_3d_demo(mg_vulkan* v) {
         vkDestroyPipeline(v->device, v->pipelines[PIPELINE_VOXELIZE], NULL);
         v->pipelines[PIPELINE_VOXELIZE] = VK_NULL_HANDLE;
     }
-
-    
-
-
-    
 
     // 3. Nettoyer la référence du Matériau et détruire la Signature (PipelineLayout)
     memset(&v->cubeMaterial, 0, sizeof(v->cubeMaterial));
@@ -2775,16 +2814,33 @@ void mg_vulkan_next_frame(uint32_t win_width, uint32_t win_height) {
         // Lumière 3 : Torche chaude opposée
         ubo->lights[3] = (mg_PointLight){ {  4.5f, 2.0f,  2.0f, 18.0f }, { 1.0f, 0.50f, 0.15f, 18.0f * flicker1 } };
 
+        //Je peux déplacer la caméra suivant 3 axes
         float fwd = 0.0f, right = 0.0f, up = 0.0f;
-        if (itf->Keys[17].pressed) fwd   += 1.0f;
-        if (itf->Keys[31].pressed) fwd   -= 1.0f;
+        if (itf->Keys[17].pressed) fwd   -= 1.0f;
+        if (itf->Keys[31].pressed) fwd   += 1.0f;
         if (itf->Keys[32].pressed) right += 1.0f;
         if (itf->Keys[30].pressed) right -= 1.0f;
         if (itf->Keys[46].pressed) up    -= 1.0f;
         if (itf->Keys[18].pressed) up    += 1.0f;
 
-        mg_pga_camera_update(&v->cam3D, fwd, right, up, -itf->delta_smoothX , -itf->delta_smoothY , itf->delta_time);
+    //Je peux bloquer le mouvement de la souris en appuyant sur la barre d'espace
+        static bool spacetoggle = false;
+        static float mousefactor = 1.0f;
+        if (!itf->Keys[0x39].pressed & spacetoggle)
+        {
+            if(mousefactor > 0.0f)mousefactor = 0.0f;
+            else mousefactor = 1.0f;
+                spacetoggle = false;
+        }
+        else if (itf->Keys[0x39].pressed)spacetoggle = true;
+        
+    //La caméra est mise à jour
+        mg_pga_camera_update(&v->cam3D, fwd, right, up, -itf->delta_smoothX*mousefactor , -itf->delta_smoothY*mousefactor , itf->base * 0.0f, itf->delta_time);
+    
+    //Le delta de la souris à été traité
         itf->delta_directX = itf->delta_directY = 0.0f;
+    
+    //On copie la caméra dans une matrice de vue
         mg_pga_camera_get_view(&v->cam3D, ubo->view);
        
 
@@ -2842,7 +2898,7 @@ void mg_vulkan_next_frame(uint32_t win_width, uint32_t win_height) {
         /*mg_render_pass_ctx pass3D;
         mg_render_begin_pass(&pass3D, cmd, v->sig3D.pipelineLayout, v->globalSet, globalOffset);
         mg_render_bind_material(&pass3D, &v->cubeMaterial, &objPC);
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->pipe3D);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->pipelines[PIPELINE_FINAL]);
 
         for (uint32_t i = 0; i < v->sponza.partCount; i++) {
             memcpy(objPC.model, v->sponza.parts[i].model, sizeof(float) * 16);
@@ -2863,7 +2919,7 @@ void mg_vulkan_next_frame(uint32_t win_width, uint32_t win_height) {
         
         
         //vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->pipelines[PIPELINE_ALPHA]);
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->pipe3D);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->pipelines[PIPELINE_FINAL]);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->sig3D.pipelineLayout, 
         0, 1, &v->globalSet, 1, &globalOffset);
         

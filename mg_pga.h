@@ -29,7 +29,7 @@ typedef struct {
     float target[3];     // Point cible en mode Orbite
     float distance;      // Rayon d'orbite autour de target
     float moveSpeed;
-    float lookSpeed;
+    
 } mg_pga_camera;
 
 // --- OPÉRATIONS FONDAMENTALES PGA ---
@@ -185,16 +185,16 @@ static inline void mg_pga_camera_init(mg_pga_camera* cam, float x, float y, floa
     cam->pos[1] = y;
     cam->pos[2] = z;
     cam->moveSpeed = 3.0f;
-    cam->lookSpeed = 0.003f;
     cam->motor = mg_pga_translator(x, y, z);
 }
 
 static inline void mg_pga_camera_update(
     mg_pga_camera* cam,
     float forward, float right, float up,
-    float deltaYaw, float deltaPitch,
-    float dt
-) {
+    float deltaYaw, 
+    float deltaPitch,
+    float zoom, 
+    float dt) {
     cam->yaw   += deltaYaw;
     cam->pitch += deltaPitch;
 
@@ -210,15 +210,17 @@ static inline void mg_pga_camera_update(
     mg_pga_motor_to_mat4(rot, rotMat);
     float rightVec[3]   = {  rotMat[0],  rotMat[1],  rotMat[2] };
     float upVec[3]      = {  rotMat[4],  rotMat[5],  rotMat[6] };
-    float forwardVec[3] = { -rotMat[8], -rotMat[9], -rotMat[10] };
+    float forwardVec[3] = {  rotMat[8],  rotMat[9],  rotMat[10] };
+
+    mg_pga_motor rot2 = mg_pga_mul(mg_pga_translator(0, 0, zoom),rot);
 
     float dist = cam->moveSpeed * dt;
-    for (int i = 0; i < 3; i++) {
-        cam->pos[i] += (forwardVec[i] * forward + rightVec[i] * right + upVec[i] * up) * dist;
-    }
+    cam->pos[0] += (forwardVec[0] * forward + rightVec[0] * right + upVec[0] * up) * dist;
+    cam->pos[1] += (forwardVec[1] * forward + rightVec[1] * right + upVec[1] * up) * dist;  
+    cam->pos[2] += (forwardVec[2] * forward + rightVec[2] * right + upVec[2] * up) * dist;
 
     mg_pga_motor trans = mg_pga_translator(cam->pos[0], cam->pos[1], cam->pos[2]);
-    cam->motor = mg_pga_normalize(mg_pga_mul(rot, trans));
+    cam->motor = mg_pga_normalize(mg_pga_mul(rot2, trans));
 }
 
 static inline void mg_pga_camera_get_view(const mg_pga_camera* cam, float outView[16]) {

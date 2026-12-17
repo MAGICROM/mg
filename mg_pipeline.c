@@ -239,3 +239,368 @@ VkPipeline mg_compute_pipeline_create(
     return pipeline;
 }
 
+uint32_t flags[16] = {0};
+VkPipeline  pipelines[16] = {0};
+VkPipelineLayout layouts[16] = {0};
+VkDescriptorSet sets[16] = {0};
+
+uint32_t next_pipe = 0UL;
+uint32_t next_layout = 0UL;
+uint32_t next_set = 0UL;
+
+// 0. Booleans
+bool hasDepth = true;
+bool enableDepthTest = true;
+bool enableDepthWrite = true;
+bool enableBlend = false;
+bool enableDepthBias = false;
+bool hasColor = false;
+
+// 1. Shader Stages
+    VkPipelineShaderStageCreateInfo stages[2] = {
+        {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            .stage = VK_SHADER_STAGE_VERTEX_BIT,
+            .module = VK_NULL_HANDLE,
+            .pName = "main"
+        },
+        {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
+            .module = VK_NULL_HANDLE,
+            .pName = "main"
+        }
+    };
+  
+// 2. Vertex Input
+    VkPipelineVertexInputStateCreateInfo vertexInput = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+        .vertexBindingDescriptionCount = 0,
+        .pVertexBindingDescriptions = NULL,
+        .vertexAttributeDescriptionCount = 0,
+        .pVertexAttributeDescriptions = NULL
+    };
+
+// 3. Input Assembly
+    VkPipelineInputAssemblyStateCreateInfo inputAssembly = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+        .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+        .primitiveRestartEnable = VK_FALSE
+    };
+
+// 4. Viewport & Scissor (Dynamiques)
+    VkPipelineViewportStateCreateInfo viewportState = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+        .viewportCount = 1,
+        .scissorCount = 1
+    };
+
+// 5. Rasterizer
+    VkPipelineRasterizationStateCreateInfo rasterizer = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+        .depthClampEnable = VK_FALSE,
+        .rasterizerDiscardEnable = VK_FALSE,
+        .polygonMode = VK_POLYGON_MODE_FILL,
+        .cullMode = VK_CULL_MODE_BACK_BIT,           // <-- Utilise la variable calculée par le preset !
+        .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE,         // <-- Utilise desc->frontFace au lieu de forcer CCW !
+        .depthBiasEnable = VK_FALSE,
+        .depthBiasConstantFactor = 0.0f,
+        .depthBiasSlopeFactor = 0.0f,
+        .depthBiasClamp = 0.0f,
+        .lineWidth = 1.0f
+    };
+    
+// 6. Multisampling
+    VkPipelineMultisampleStateCreateInfo multisampling = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+        .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+        .sampleShadingEnable = VK_FALSE
+    };
+
+// 7. Depth & Stencil
+    VkPipelineDepthStencilStateCreateInfo depthStencil = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+        .depthTestEnable = VK_FALSE,
+        .depthWriteEnable = VK_FALSE,
+        .depthCompareOp = VK_COMPARE_OP_LESS,
+        .depthBoundsTestEnable = VK_FALSE,
+        .stencilTestEnable = VK_FALSE
+    };
+
+// 8. Color Blending
+    VkPipelineColorBlendAttachmentState colorBlendAttachment = {
+        .blendEnable = VK_FALSE,
+        .srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA,
+        .dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+        .colorBlendOp = VK_BLEND_OP_ADD,
+        .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE,
+        .dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+        .alphaBlendOp = VK_BLEND_OP_ADD,
+        .colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                          VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT
+    };
+
+    VkPipelineColorBlendStateCreateInfo colorBlending = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+        .logicOpEnable = VK_FALSE,
+        .attachmentCount = 1,
+        .pAttachments = &colorBlendAttachment
+    };
+
+// 9. Dynamic States
+        VkDynamicState dynamicStates[] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+        VkDynamicState dynamicStatesBias[] = {
+        VK_DYNAMIC_STATE_VIEWPORT,
+        VK_DYNAMIC_STATE_SCISSOR,
+        VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE, // Pour appeler vkCmdSetDepthBiasEnable
+        VK_DYNAMIC_STATE_DEPTH_BIAS         // Pour appeler vkCmdSetDepthBias
+        }; 
+        VkPipelineDynamicStateCreateInfo dynamicState = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+            .dynamicStateCount = 2,
+            .pDynamicStates = dynamicStates
+        };
+
+// 10. Dynamic Rendering (Vulkan 1.3)
+    VkFormat color_static;
+    VkPipelineRenderingCreateInfo renderingInfo = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+        .colorAttachmentCount = 1,
+        .pColorAttachmentFormats = &color_static,
+    };
+
+VkGraphicsPipelineCreateInfo pipelineInfo = {
+        .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+        .pNext = &renderingInfo,
+        .stageCount = 0,
+        .pStages = stages,
+        .pVertexInputState = &vertexInput,
+        .pInputAssemblyState = &inputAssembly,
+        .pViewportState = &viewportState,
+        .pRasterizationState = &rasterizer,
+        .pMultisampleState = &multisampling,
+        .pDepthStencilState = &depthStencil,
+        .pColorBlendState = &colorBlending,
+        .pDynamicState = &dynamicState,
+        .layout = VK_NULL_HANDLE
+};
+
+
+
+void mg_pipe_new(VkFormat color,VkFormat depth) {
+    hasDepth = (depth != VK_FORMAT_UNDEFINED) && enableDepthTest;
+        
+    depthStencil.depthTestEnable = hasDepth ? VK_TRUE : VK_FALSE;
+    depthStencil.depthWriteEnable = (hasDepth && enableDepthWrite) ? VK_TRUE : VK_FALSE,
+    depthStencil.depthCompareOp = VK_COMPARE_OP_LESS;
+    depthStencil.depthBoundsTestEnable = VK_FALSE;
+    depthStencil.stencilTestEnable = VK_FALSE;
+
+    colorBlendAttachment.blendEnable = enableBlend ? VK_TRUE : VK_FALSE;
+
+    color_static = color;
+    renderingInfo.depthAttachmentFormat = depth;
+
+    if(enableDepthBias) {
+        dynamicState.dynamicStateCount = 4;
+        dynamicState.pDynamicStates = dynamicStatesBias;
+    }
+}
+
+VkDevice mg_get_device(void);
+VkPipelineCache cache = VK_NULL_HANDLE;
+VkDescriptorSetLayout rawLayouts[16];
+uint32_t rawsetCount = 0;
+
+VkDescriptorSetLayoutBinding set0[8];
+uint32_t n0 = 0;
+VkDescriptorSetLayoutBinding set1[8];
+uint32_t n1 = 0;
+VkDescriptorSetLayoutBinding set2[8];
+uint32_t n2 = 0;
+VkDescriptorSetLayoutBinding set3[8];
+uint32_t n3 = 0;
+
+VkDescriptorSetLayout mg_descriptor_layout(uint32_t n) {
+    return rawLayouts[n];
+}
+
+void mg_create_desc_layout(uint32_t set) {
+VkDescriptorSetLayoutBinding * pedit = NULL;
+    uint32_t *pcounter = NULL;
+    if(set==0){pedit = set0;pcounter = &n0;}
+    if(set==1){pedit = set1;pcounter = &n1;}
+    if(set==2){pedit = set2;pcounter = &n2;}
+    if(set==3){pedit = set3;pcounter = &n3;}
+    if(!(*pcounter))return;
+
+    VkDescriptorSetLayoutCreateInfo setInfo = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        .bindingCount = (*pcounter),
+        .pBindings = pedit
+    };
+    VkResult res = vkCreateDescriptorSetLayout(mg_get_device(), &setInfo, NULL, &rawLayouts[rawsetCount]);
+    //Il a bien été créé et tamponné
+    flags[rawsetCount++] |= MG_VALID_SETLAYOUT;
+}
+
+VkPipelineLayout mg_pipe_layout(uint32_t pushConstantBytes,
+                                VkShaderStageFlags pushStages){
+   
+    mg_create_desc_layout(0);
+    mg_create_desc_layout(1);
+    mg_create_desc_layout(2);
+    mg_create_desc_layout(3);
+   
+    VkPushConstantRange pushRange = {
+        .stageFlags = pushStages,
+        .offset = 0,
+        .size = pushConstantBytes
+    };
+
+    VkPipelineLayoutCreateInfo pipeLayoutInfo = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        .setLayoutCount = rawsetCount,
+        .pSetLayouts = (rawsetCount > 0) ? rawLayouts : NULL,
+        .pushConstantRangeCount = (pushConstantBytes > 0) ? 1 : 0,
+        .pPushConstantRanges = (pushConstantBytes > 0) ? &pushRange : NULL
+    };
+
+    if (vkCreatePipelineLayout(mg_get_device(), &pipeLayoutInfo, NULL, &layouts[next_layout]) != VK_SUCCESS)
+    {
+        return VK_NULL_HANDLE;
+    }
+    pipelineInfo.layout = layouts[next_layout];
+    
+    //Il a bien été créé et tamponné
+    flags[next_layout] |= MG_VALID_LAYOUT;
+    
+    return layouts[next_layout++];
+}
+
+VkPipelineLayout mg_layout(){return pipelineInfo.layout;}
+
+#include <shaderc/shaderc.h>
+VkShaderModule mg_shader_load(const char *path,shaderc_shader_kind kind);
+VkPipeline mg_pipe_create_src(const char *vertsrc,const char *fragsrc)
+{
+    uint32_t count = 0;
+    if(vertsrc)count++;
+    if(fragsrc)count++;
+    
+    stages[0].module = vertsrc ? mg_shader_load(vertsrc, shaderc_vertex_shader) : VK_NULL_HANDLE;
+    stages[1].module = fragsrc ? mg_shader_load(fragsrc, shaderc_fragment_shader) : VK_NULL_HANDLE; 
+    pipelineInfo.stageCount = count;
+    
+    if (vkCreateGraphicsPipelines(mg_get_device(), cache, 1, &pipelineInfo, NULL, &pipelines[next_pipe]) != VK_SUCCESS) {
+        return VK_NULL_HANDLE;
+    }
+
+    if(vertsrc)vkDestroyShaderModule(mg_get_device(), stages[0].module, NULL);
+    if(fragsrc)vkDestroyShaderModule(mg_get_device(), stages[1].module, NULL);
+    
+    //Il a bien été créé et tamponné
+    flags[next_pipe] |= MG_VALID_PIPELINE;
+    
+    return pipelines[next_pipe++];
+}
+
+VkPipeline mg_pipe_create(VkShaderModule vert,VkShaderModule frag) {
+    uint32_t count = 0;
+    if(vert)count++;
+    if(frag)count++;
+    
+    stages[0].module = vert;
+    stages[1].module = frag;
+    pipelineInfo.stageCount = count;
+    
+    if (vkCreateGraphicsPipelines(mg_get_device(), cache, 1, &pipelineInfo, NULL, &pipelines[next_pipe]) != VK_SUCCESS) {
+        return VK_NULL_HANDLE;
+    }
+    
+    //Il a bien été créé et tamponné
+    flags[next_pipe] |= MG_VALID_PIPELINE;
+    return pipelines[next_pipe++];
+}
+
+void mg_pipe_decl_vertex(VkVertexInputBindingDescription* pvert,
+                        VkVertexInputAttributeDescription* descs, 
+                        uint32_t n ) {
+    vertexInput.vertexBindingDescriptionCount = pvert ? 1 : 0;
+    vertexInput.pVertexBindingDescriptions = pvert ? pvert : NULL;
+    vertexInput.vertexAttributeDescriptionCount = n;
+    vertexInput.pVertexAttributeDescriptions = descs;
+}
+
+void mg_pipe_cull(VkCullModeFlags flags) {
+    rasterizer.cullMode = flags;
+}
+
+void mg_pipe_blend(VkBool32 doit) {
+    colorBlendAttachment.blendEnable = doit;
+    doit ? enableBlend = VK_TRUE : VK_FALSE;
+}
+
+void mg_pipe_depth_test(VkBool32 test,VkBool32 write) {
+    depthStencil.depthTestEnable = test;
+    depthStencil.depthWriteEnable = write;
+    test ? enableDepthTest = VK_TRUE : VK_FALSE;
+    write ? enableDepthWrite = VK_TRUE : VK_FALSE;
+}
+
+void mg_pipe_decl_io_clr(void) {
+    n0=n1=n2=n3=0;
+    rawsetCount = 0;
+}
+
+void mg_pipe_decl_io(uint32_t set, 
+                    uint32_t bind,
+                    VkDescriptorType type,VkShaderStageFlags flags) {
+    VkDescriptorSetLayoutBinding * pedit = NULL;
+    uint32_t *pcounter = NULL;
+    if(set==0){pedit = set0;pcounter = &n0;}
+    if(set==1){pedit = set1;pcounter = &n1;}
+    if(set==2){pedit = set2;pcounter = &n2;}
+    if(set==3){pedit = set3;pcounter = &n3;}
+        pedit[bind].binding = bind;
+        pedit[bind].descriptorCount = 1;
+        pedit[bind].descriptorType = type;
+        pedit[bind].stageFlags = flags;
+    if(bind+1 > *(pcounter))*(pcounter)=bind+1;
+}
+
+VkDescriptorSet mg_pipe_set_ubo(uint32_t set,uint32_t binding,VkDescriptorPool descriptorPool,VkBuffer buffer,VkDeviceSize size) {
+    
+    VkDescriptorSetAllocateInfo allocInfo = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+        .descriptorPool = descriptorPool,
+        .descriptorSetCount = 1,
+        .pSetLayouts = &rawLayouts[set]
+    };
+
+    VkDescriptorSet cset = VK_NULL_HANDLE;
+    if (vkAllocateDescriptorSets(mg_get_device(), &allocInfo, &cset) != VK_SUCCESS) {
+        return VK_NULL_HANDLE;
+    }
+
+    VkDescriptorBufferInfo bufInfos = {
+        .buffer = buffer,
+        .offset = 0,
+        .range = size
+    };
+    
+    VkWriteDescriptorSet vkWrites = {
+        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        .dstSet = cset,
+        .dstBinding = binding,
+        .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+        .pBufferInfo = &bufInfos
+    };
+
+    //Il a bien été créé et tamponné
+    flags[next_set++] |= MG_VALID_SET;
+    
+    vkUpdateDescriptorSets(mg_get_device(), 1, &vkWrites, 0, NULL);
+    return cset;
+}
