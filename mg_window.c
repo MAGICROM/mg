@@ -191,6 +191,7 @@ void mg_window_loop(void) {
 static volatile bool g_render_running = true;
 
 #include "mg_vulkan.h"
+void mg_vulkan_attach_win32(HWND hwnd);
 // --- THREAD DE RENDU VULKAN ---
 unsigned __stdcall vulkan_render_thread(void* arg) {
     HWND hwnd = (HWND)arg;
@@ -209,7 +210,7 @@ unsigned __stdcall vulkan_render_thread(void* arg) {
     mg_vulkan_close();
     return 0;
 }
-
+int end_audio();
 // --- THREAD DE FENETRE WINDOWS ---
 unsigned __stdcall windows_msg_loop(void* arg) {
 	// 1. Créer la fenêtre sur le thread principal (obligatoire sous Win32)
@@ -221,7 +222,7 @@ unsigned __stdcall windows_msg_loop(void* arg) {
 
     // 3. Lancer la boucle d'événements Windows (bloque jusqu'à la fermeture de la fenêtre)
     mg_window_loop();
-
+    end_audio();
     // 4. La fenêtre est fermée : arrêter proprement le thread Vulkan et attendre sa fin
     g_render_running = false;
     WaitForSingleObject(hRenderThread, INFINITE);

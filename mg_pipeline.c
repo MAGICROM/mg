@@ -1,5 +1,29 @@
 #include "mg_pipeline.h"
 
+enum maxous
+{
+    MAX_PIPELINES = 32,
+    MAX_LAYOUTS = 16,
+    MAX_SETS = 64,
+    MAD_MAX = 64
+};
+
+
+uint32_t            flags[MAD_MAX] = {0};
+
+VkPipeline          pipelines[MAX_PIPELINES] = {0};
+uint32_t next_pipe      = 0UL;
+
+VkPipelineLayout    layouts[MAX_LAYOUTS] = {0};
+uint32_t next_layout    = 0UL;
+
+VkDescriptorSetLayout setLayouts[16];
+uint32_t rawsetCount = 0;
+
+VkDescriptorSet     sets[MAX_SETS] = {0};
+uint32_t next_set       = 0UL;
+
+
 VkPipeline mg_pipeline_create(VkDevice device, const mg_pipeline_desc* desc, VkPipelineLayout rawPipelineLayout) {
     if (!desc) {
         return VK_NULL_HANDLE;
@@ -239,14 +263,10 @@ VkPipeline mg_compute_pipeline_create(
     return pipeline;
 }
 
-uint32_t flags[16] = {0};
-VkPipeline  pipelines[16] = {0};
-VkPipelineLayout layouts[16] = {0};
-VkDescriptorSet sets[16] = {0};
 
-uint32_t next_pipe = 0UL;
-uint32_t next_layout = 0UL;
-uint32_t next_set = 0UL;
+
+
+
 
 // 0. Booleans
 bool hasDepth = true;
@@ -405,52 +425,56 @@ void mg_pipe_new(VkFormat color,VkFormat depth) {
         dynamicState.dynamicStateCount = 4;
         dynamicState.pDynamicStates = dynamicStatesBias;
     }
+
+    bool hasColor = (color != VK_FORMAT_UNDEFINED);
+    colorBlending.attachmentCount = hasColor ? 1 : 0;
+    colorBlending.pAttachments = hasColor ? &colorBlendAttachment : NULL;
+    renderingInfo.colorAttachmentCount = hasColor ? 1 : 0;
+    renderingInfo.pColorAttachmentFormats = hasColor ? &color_static : NULL;
 }
 
 VkDevice mg_get_device(void);
 VkPipelineCache cache = VK_NULL_HANDLE;
-VkDescriptorSetLayout rawLayouts[16];
-uint32_t rawsetCount = 0;
 
-VkDescriptorSetLayoutBinding set0[8];
+
+VkDescriptorSetLayoutBinding bindings0[8];
 uint32_t n0 = 0;
-VkDescriptorSetLayoutBinding set1[8];
+VkDescriptorSetLayoutBinding bindings1[8];
 uint32_t n1 = 0;
-VkDescriptorSetLayoutBinding set2[8];
+VkDescriptorSetLayoutBinding bindings2[8];
 uint32_t n2 = 0;
-VkDescriptorSetLayoutBinding set3[8];
+VkDescriptorSetLayoutBinding bindings3[8];
 uint32_t n3 = 0;
 
 VkDescriptorSetLayout mg_descriptor_layout(uint32_t n) {
-    return rawLayouts[n];
+    return setLayouts[n];
 }
 
-void mg_create_desc_layout(uint32_t set) {
+VkDescriptorSetLayout mg_pipe_layout_io(uint32_t set) {
 VkDescriptorSetLayoutBinding * pedit = NULL;
     uint32_t *pcounter = NULL;
-    if(set==0){pedit = set0;pcounter = &n0;}
-    if(set==1){pedit = set1;pcounter = &n1;}
-    if(set==2){pedit = set2;pcounter = &n2;}
-    if(set==3){pedit = set3;pcounter = &n3;}
-    if(!(*pcounter))return;
+    if(set==0){pedit = bindings0;pcounter = &n0;}
+    if(set==1){pedit = bindings1;pcounter = &n1;}
+    if(set==2){pedit = bindings2;pcounter = &n2;}
+    if(set==3){pedit = bindings3;pcounter = &n3;}
+    if(!(*pcounter))return VK_NULL_HANDLE;
 
     VkDescriptorSetLayoutCreateInfo setInfo = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
         .bindingCount = (*pcounter),
         .pBindings = pedit
     };
-    VkResult res = vkCreateDescriptorSetLayout(mg_get_device(), &setInfo, NULL, &rawLayouts[rawsetCount]);
+    VkResult res = vkCreateDescriptorSetLayout(mg_get_device(), &setInfo, NULL, &setLayouts[rawsetCount]);
     //Il a bien été créé et tamponné
-    flags[rawsetCount++] |= MG_VALID_SETLAYOUT;
+    flags[rawsetCount] |= MG_VALID_SETLAYOUT;
+    return setLayouts[rawsetCount++];
 }
+
+
+
 
 VkPipelineLayout mg_pipe_layout(uint32_t pushConstantBytes,
                                 VkShaderStageFlags pushStages){
-   
-    mg_create_desc_layout(0);
-    mg_create_desc_layout(1);
-    mg_create_desc_layout(2);
-    mg_create_desc_layout(3);
    
     VkPushConstantRange pushRange = {
         .stageFlags = pushStages,
@@ -461,7 +485,7 @@ VkPipelineLayout mg_pipe_layout(uint32_t pushConstantBytes,
     VkPipelineLayoutCreateInfo pipeLayoutInfo = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
         .setLayoutCount = rawsetCount,
-        .pSetLayouts = (rawsetCount > 0) ? rawLayouts : NULL,
+        .pSetLayouts = (rawsetCount > 0) ? setLayouts : NULL,
         .pushConstantRangeCount = (pushConstantBytes > 0) ? 1 : 0,
         .pPushConstantRanges = (pushConstantBytes > 0) ? &pushRange : NULL
     };
@@ -476,6 +500,39 @@ VkPipelineLayout mg_pipe_layout(uint32_t pushConstantBytes,
     flags[next_layout] |= MG_VALID_LAYOUT;
     
     return layouts[next_layout++];
+}
+
+
+void mg_pipe_destroy_io(uint32_t set) {
+    if(flags[set] & MG_VALID_SETLAYOUT && setLayouts[set])
+    {    
+        vkDestroyDescriptorSetLayout(mg_get_device(),setLayouts[set],NULL);
+        flags[set]&=~MG_VALID_SETLAYOUT;
+    }
+}
+
+void mg_pipe_destroy_layout(uint32_t set) {
+    if(flags[set] & MG_VALID_LAYOUT && layouts[set])
+    {    
+        vkDestroyPipelineLayout(mg_get_device(),layouts[set],NULL);
+        flags[set]&=~MG_VALID_LAYOUT;
+    }
+}
+
+void mg_pipe_destroy(uint32_t set) {
+    if(flags[set] & MG_VALID_PIPELINE && pipelines[set])
+    {    
+        vkDestroyPipeline(mg_get_device(),pipelines[set],NULL);
+        flags[set]&=~MG_VALID_PIPELINE;
+    }
+}
+
+void mg_pipe_free_io(VkDescriptorPool descriptorPool,uint32_t set) {
+    if(flags[set] & MG_VALID_SET && sets[set])
+    {    
+        vkFreeDescriptorSets(mg_get_device(),descriptorPool,1,&sets[set]);
+        flags[set]&=~MG_VALID_SET;
+    }
 }
 
 VkPipelineLayout mg_layout(){return pipelineInfo.layout;}
@@ -523,6 +580,8 @@ VkPipeline mg_pipe_create(VkShaderModule vert,VkShaderModule frag) {
     return pipelines[next_pipe++];
 }
 
+
+
 void mg_pipe_decl_vertex(VkVertexInputBindingDescription* pvert,
                         VkVertexInputAttributeDescription* descs, 
                         uint32_t n ) {
@@ -534,6 +593,24 @@ void mg_pipe_decl_vertex(VkVertexInputBindingDescription* pvert,
 
 void mg_pipe_cull(VkCullModeFlags flags) {
     rasterizer.cullMode = flags;
+}
+
+void mg_pipe_face(VkFrontFace face,VkBool32 shadowbias) {
+    rasterizer.frontFace = face;
+    rasterizer.depthBiasEnable = shadowbias ? VK_TRUE : VK_FALSE;
+    rasterizer.depthBiasConstantFactor = shadowbias ? 1.25f : 0.0f;
+    rasterizer.depthBiasSlopeFactor = shadowbias ? 1.75f : 0.0f;
+    rasterizer.depthBiasClamp = 0.0f;
+    if(shadowbias)
+    {
+        dynamicState.dynamicStateCount = 4;
+        dynamicState.pDynamicStates = dynamicStatesBias;
+    }
+    else
+    {
+        dynamicState.dynamicStateCount = 2,
+        dynamicState.pDynamicStates = dynamicStates;
+    }
 }
 
 void mg_pipe_blend(VkBool32 doit) {
@@ -558,10 +635,10 @@ void mg_pipe_decl_io(uint32_t set,
                     VkDescriptorType type,VkShaderStageFlags flags) {
     VkDescriptorSetLayoutBinding * pedit = NULL;
     uint32_t *pcounter = NULL;
-    if(set==0){pedit = set0;pcounter = &n0;}
-    if(set==1){pedit = set1;pcounter = &n1;}
-    if(set==2){pedit = set2;pcounter = &n2;}
-    if(set==3){pedit = set3;pcounter = &n3;}
+    if(set==0){pedit = bindings0;pcounter = &n0;}
+    if(set==1){pedit = bindings1;pcounter = &n1;}
+    if(set==2){pedit = bindings2;pcounter = &n2;}
+    if(set==3){pedit = bindings3;pcounter = &n3;}
         pedit[bind].binding = bind;
         pedit[bind].descriptorCount = 1;
         pedit[bind].descriptorType = type;
@@ -575,7 +652,7 @@ VkDescriptorSet mg_pipe_set_ubo(uint32_t set,uint32_t binding,VkDescriptorPool d
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
         .descriptorPool = descriptorPool,
         .descriptorSetCount = 1,
-        .pSetLayouts = &rawLayouts[set]
+        .pSetLayouts = &setLayouts[set]
     };
 
     VkDescriptorSet cset = VK_NULL_HANDLE;

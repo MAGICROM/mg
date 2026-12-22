@@ -10,8 +10,7 @@
 #define VOXEL_MIP_LEVELS 8 // log2(128) + 1 = 8
 
 typedef struct mg_voxel_radiance{
-    mg_pipeline_signature   sigVoxelize;
-    
+    VkPipelineLayout        VoxelizeLayout;
     VkPipelineLayout        voxelComputePipeLayout;
 
     VkDescriptorSetLayout   voxelComputeSetLayout;

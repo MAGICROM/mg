@@ -61,8 +61,8 @@ typedef struct {
 typedef struct {
     mg_mesh mesh;
     float model[16];
-    float bb_min[3];
-    float bb_max[3];
+    float aa[3];
+    float bb[3];
     bool isAlphaMasked;
     int32_t materialIndex; // <-- -1 si aucun matériau
 } mg_scene_part;
@@ -126,7 +126,7 @@ void mg_mat4_mul(float out[16], const float a[16], const float b[16]);
 void mg_mat4_translate(float out[16], float x, float y, float z);
 void mg_mat4_rotate_y(float out[16], float angleRad);
 void mg_mat4_rotate_x(float out[16], float angleRad);
-void mg_mat4_perspective_vk(float out[16], float fovYRad, float aspect, float nearZ, float farZ);
+void mg_mat4_perspective_vk(float out[16], float base, float fovYRad, float aspect, float nearZ, float farZ);
 void mg_mat4_look_at(float out[16], const float eye[3], const float center[3], const float up[3]);
 void mg_mat4_ortho_vulkan(float out[16], float left, float right, float bottom, float top, float zNear, float zFar);
 bool mg_texture_create_1x1(

@@ -1,19 +1,8 @@
-
-#include <stdbool.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-
-#ifdef _WIN32
-    #define WIN32_LEAN_AND_MEAN
-    #include <windows.h>
-    #define VK_USE_PLATFORM_WIN32_KHR
-#elif defined(__linux__)
-    #define VK_USE_PLATFORM_WAYLAND_KHR
-#endif
-
 #include "mg_vulkan.h"
+
+extern VkPipeline          pipelines[];
+extern VkPipelineLayout    layouts[];
+extern VkDescriptorSetLayout setLayouts[];
 
 // ============================================================================
 // 0. CLASSES STATIQUES 
@@ -34,6 +23,8 @@ mg_swapchain Vswapchain_Static;
 mg_swapchain* mg_get_swapchain(void) {
     return &Vswapchain_Static;
 }
+
+sn_Interface *pinterface;
 
 // ============================================================================
 // 1. OUVERTURE DE L'INSTANCE (MULTIPLATEFORME)
@@ -525,6 +516,7 @@ static uint32_t mg_find_memory_type(VkPhysicalDevice physDevice, uint32_t typeFi
     return 0; // Ou assert(0 && "Type de mémoire introuvable")
 }
 
+
 void mg_create_depth_buffer(mg_vulkan* v, mg_swapchain* sc) {
     sc->depthFormat = VK_FORMAT_D32_SFLOAT;
 
@@ -592,166 +584,6 @@ void mg_destroy_depth_buffer(mg_vulkan* v, mg_swapchain* sc) {
         vkFreeMemory(v->device, sc->depthImageMemory, NULL);
         sc->depthImageMemory = VK_NULL_HANDLE;
     }
-}
-
-// ============================================================================
-// HELPERS
-// ============================================================================
-
-static void mg_immediate_submit(mg_vulkan* v, void (*record_fn)(VkCommandBuffer cmd, void* userData), void* userData) {
-    VkCommandBufferAllocateInfo allocInfo = {
-        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-        .commandPool = v->commandPool,
-        .commandBufferCount = 1
-    };
-    VkCommandBuffer cmd;
-    vkAllocateCommandBuffers(v->device, &allocInfo, &cmd);
-
-    VkCommandBufferBeginInfo beginInfo = {
-        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
-    };
-    vkBeginCommandBuffer(cmd, &beginInfo);
-    
-    record_fn(cmd, userData); // Enregistre la copie (Buffer ou Image)
-    
-    vkEndCommandBuffer(cmd);
-
-    VkCommandBufferSubmitInfo cmdInfo = {
-        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
-        .commandBuffer = cmd
-    };
-    VkSubmitInfo2 submitInfo = {
-        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
-        .commandBufferInfoCount = 1,
-        .pCommandBufferInfos = &cmdInfo
-    };
-
-    vkQueueSubmit2(v->graphicsQueue, 1, &submitInfo, VK_NULL_HANDLE);
-    vkQueueWaitIdle(v->graphicsQueue); // Attente uniquement au chargement initial !
-
-    vkFreeCommandBuffers(v->device, v->commandPool, 1, &cmd);
-}
-//-----------------------------------------------------------------------------
-static void helper_record_buffer_copy(VkCommandBuffer cmd, void* userData) {
-    BufferCopyCtx* ctx = (BufferCopyCtx*)userData;
-    VkBufferCopy region = { .srcOffset = 0, .dstOffset = 0, .size = ctx->size };
-    vkCmdCopyBuffer(cmd, ctx->src, ctx->dst, 1, &region);
-}
-
-// Crée un Vertex/Index Buffer en VRAM rapide et y copie les données CPU
-bool mg_vram_create_buffer(mg_vulkan* v, const void* data, VkDeviceSize size,
-                           VkBufferUsageFlags usage, VkBuffer* outVramBuffer) {
-    // 1. Créer le buffer final dans la VRAM rapide (DEVICE_LOCAL)
-    if (!mg_heap_create_buffer(&v->vramHeap, size, usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                               outVramBuffer, NULL, NULL)) {
-        return false;
-    }
-
-    // 2. Créer un buffer temporaire de staging dans le tas partagé CPU->GPU
-    VkBuffer stagingBuf;
-    void* mapped = NULL;
-    // (Note : On utilise un tas de staging dédié aux chargements pour ne pas toucher au frameRing)
-    if (!mg_heap_create_buffer(&v->stagingLoadHeap, size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                               &stagingBuf, NULL, &mapped)) {
-        return false;
-    }
-
-    // 3. Copie CPU -> Staging -> VRAM GPU
-    memcpy(mapped, data, (size_t)size);
-
-    BufferCopyCtx ctx = { .src = stagingBuf, .dst = *outVramBuffer, .size = size };
-    mg_immediate_submit(v, helper_record_buffer_copy, &ctx);
-
-    // 4. Nettoyage immédiat du staging temporaire !
-    vkDestroyBuffer(v->device, stagingBuf, NULL);
-    mg_heap_reset(&v->stagingLoadHeap);
-    return true;
-}
-//-----------------------------------------------------------------------------
-static void helper_record_image_copy(VkCommandBuffer cmd, void* userData) {
-    ImageCopyCtx* ctx = (ImageCopyCtx*)userData;
-
-    // A. Transition UNDEFINED -> TRANSFER_DST_OPTIMAL
-    VkImageMemoryBarrier2 toTransfer = {
-        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-        .srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
-        .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
-        .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
-        .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-        .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-        .image = ctx->dstImage,
-        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 }
-    };
-    VkDependencyInfo dep1 = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &toTransfer };
-    vkCmdPipelineBarrier2(cmd, &dep1);
-
-    // B. Copie Staging Buffer -> Texture VRAM
-    VkBufferImageCopy region = {
-        .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
-        .imageExtent = { ctx->width, ctx->height, 1 }
-    };
-    vkCmdCopyBufferToImage(cmd, ctx->srcBuffer, ctx->dstImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
-
-    // C. Transition TRANSFER_DST_OPTIMAL -> SHADER_READ_ONLY_OPTIMAL
-    VkImageMemoryBarrier2 toShader = {
-        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-        .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
-        .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
-        .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-        .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
-        .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-        .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-        .image = ctx->dstImage,
-        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 }
-    };
-    VkDependencyInfo dep2 = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &toShader };
-    vkCmdPipelineBarrier2(cmd, &dep2);
-}
-//-----------------------------------------------------------------------------
-bool mg_vram_create_texture(mg_vulkan* v, const void* rgbaPixels, uint32_t width, uint32_t height,
-                            VkImage* outImage, VkImageView* outView) {
-    VkDeviceSize size = (VkDeviceSize)width * height * 4;
-
-    // 1. Créer la VkImage et l'attacher à vramHeap (DEVICE_LOCAL)
-    VkImageCreateInfo imgInfo = {
-        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-        .imageType = VK_IMAGE_TYPE_2D,
-        .format = VK_FORMAT_R8G8B8A8_UNORM,
-        .extent = { width, height, 1 },
-        .mipLevels = 1, .arrayLayers = 1,
-        .samples = VK_SAMPLE_COUNT_1_BIT,
-        .tiling = VK_IMAGE_TILING_OPTIMAL,
-        .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED
-    };
-    if (vkCreateImage(v->device, &imgInfo, NULL, outImage) != VK_SUCCESS) return false;
-    if (!mg_heap_bind_image(&v->vramHeap, *outImage, NULL)) return false;
-
-    // 2. Upload via stagingLoadHeap
-    VkBuffer stagingBuf;
-    void* mapped = NULL;
-    if (!mg_heap_create_buffer(&v->stagingLoadHeap, size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                               &stagingBuf, NULL, &mapped)) return false;
-
-    memcpy(mapped, rgbaPixels, (size_t)size);
-
-    ImageCopyCtx ctx = { .srcBuffer = stagingBuf, .dstImage = *outImage, .width = width, .height = height };
-    mg_immediate_submit(v, helper_record_image_copy, &ctx);
-
-    vkDestroyBuffer(v->device, stagingBuf, NULL);
-    mg_heap_reset(&v->stagingLoadHeap);
-
-    // 3. Créer l'ImageView prête à être donnée à mg_layout_slot !
-    VkImageViewCreateInfo viewInfo = {
-        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-        .image = *outImage,
-        .viewType = VK_IMAGE_VIEW_TYPE_2D,
-        .format = VK_FORMAT_R8G8B8A8_UNORM,
-        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 }
-    };
-    return vkCreateImageView(v->device, &viewInfo, NULL, outView) == VK_SUCCESS;
 }
 
 // ============================================================================
@@ -886,7 +718,7 @@ void mg_vulkan_ending(void)
     mg_tv_close(v);
 }
 
-sn_Interface *pinterface;
+
 
 typedef struct QuadPushConstants{
     float pos[2];   // wfX, wfY
@@ -1389,13 +1221,16 @@ bool mg_init_3d_demo(mg_vulkan* v, mg_swapchain* sc) {
     
     mg_pipe_decl_io_clr();
     mg_pipe_decl_io(0, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT);
+    mg_pipe_layout_io(0);
     
     mg_pipe_decl_io(1, 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_SHADER_STAGE_FRAGMENT_BIT);
     mg_pipe_decl_io(1, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_SHADER_STAGE_FRAGMENT_BIT);
     mg_pipe_decl_io(1, 2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_SHADER_STAGE_FRAGMENT_BIT);
+    mg_pipe_layout_io(1);
     
     mg_pipe_decl_io(2, 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_SHADER_STAGE_FRAGMENT_BIT);
     mg_pipe_decl_io(2, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_SHADER_STAGE_FRAGMENT_BIT);
+    mg_pipe_layout_io(2);
     
     mg_pipe_layout(sizeof(mg_object_push_constants),VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT);
     
@@ -1405,24 +1240,29 @@ bool mg_init_3d_demo(mg_vulkan* v, mg_swapchain* sc) {
     v->pipelines[PIPELINE_FINAL] = mg_pipe_create(vertMod,fragMod);
     mg_pipe_blend(VK_TRUE);
     v->pipelines[PIPELINE_ALPHA] = mg_pipe_create(vertMod,fragMod);
-    
+        
     vkDestroyShaderModule(v->device, vertMod, NULL);
     vkDestroyShaderModule(v->device, fragMod, NULL);
 
-    v->sig3D.pipelineLayout = mg_layout();
-    
     v->globalSet = mg_pipe_set_ubo(0,0,v->descriptorPool,v->frameRing.buffer,sizeof(mg_global_frame_ubo));
-    v->sets[0].handle = mg_descriptor_layout(0);
+    
+    /*v->sets[0].handle = mg_descriptor_layout(0);
     v->sets[1].handle = mg_descriptor_layout(1);
-    v->sets[2].handle = mg_descriptor_layout(2);
-    v->sig3D.sets[0].handle = mg_descriptor_layout(0);
-    v->sig3D.sets[1].handle = mg_descriptor_layout(1);
-    v->sig3D.sets[2].handle = mg_descriptor_layout(2);
-    v->sig3D.setCount = 3;
-
+    v->sets[2].handle = mg_descriptor_layout(2);*/
+   
     mg_pipe_decl_vertex(NULL,NULL,0);
     mg_pipe_cull(VK_CULL_MODE_NONE);
     v->pipelines[PIPELINE_GRID] = mg_pipe_create_src("shaders/grid.vert","shaders/grid.frag");
+    
+    mg_pipe_new(VK_FORMAT_UNDEFINED,VK_FORMAT_D32_SFLOAT);
+    mg_pipe_decl_vertex(&vBind,vAttrs,3);
+    mg_pipe_cull(VK_CULL_MODE_FRONT_BIT);
+    mg_pipe_face(VK_FRONT_FACE_CLOCKWISE, VK_TRUE);
+    
+    v->pipelines[PIPELINE_SHADOWMAP] = mg_pipe_create_src("shaders/shadow.vert",NULL);
+    mg_pipe_cull(VK_CULL_MODE_NONE);
+    v->pipelines[PIPELINE_SHADOWMAP_ALPHA] = mg_pipe_create_src("shaders/shadow_alpha.vert","shaders/shadow_alpha.frag");
+
 #endif
     // =========================================================================
     // 1. SIGNATURE & LAYOUTS (En tout premier !)
@@ -1519,7 +1359,7 @@ bool mg_init_3d_demo(mg_vulkan* v, mg_swapchain* sc) {
     v->pipelines[PIPELINE_GRID] = mg_pipeline_create(v->device, &gridDesc,VK_NULL_HANDLE);
     vkDestroyShaderModule(v->device, gridVertMod, NULL);
     vkDestroyShaderModule(v->device, gridFragMod, NULL);
-#endif
+
 
     mg_load_shader_source("shaders/shadow.vert", srcVert, sizeof(srcVert));
     VkShaderModule shadowVertMod = mg_compile_glsl_module(v->device, srcVert, shaderc_vertex_shader, err, sizeof(err));
@@ -1557,7 +1397,7 @@ bool mg_init_3d_demo(mg_vulkan* v, mg_swapchain* sc) {
 
     vkDestroyShaderModule(v->device, shadowAlphaVert, NULL);
     vkDestroyShaderModule(v->device, shadowAlphaFrag, NULL);
-
+#endif
     //PIPELINE DU COMPUTE SHADER 1
 
     VkDescriptorSetLayoutBinding computeBindings[5] = {
@@ -1726,7 +1566,9 @@ bool mg_init_3d_demo(mg_vulkan* v, mg_swapchain* sc) {
 
     
         // Compiler voxelize.vert et voxelize.frag avec ton compilateur dynamique
-    // Set 3 : Tes 3 textures 3D en écriture (avec ton générateur de bind !)
+#ifndef TEST_MG    
+
+// Set 3 : Tes 3 textures 3D en écriture (avec ton générateur de bind !)
         mg_set_binding_desc set3Descs[3] = {
             { .binding = 0, .type = MG_SLOT_STORAGE_IMAGE, .stages = VK_SHADER_STAGE_FRAGMENT_BIT }, // voxelAlbedo
             { .binding = 1, .type = MG_SLOT_STORAGE_IMAGE, .stages = VK_SHADER_STAGE_FRAGMENT_BIT }, // voxelNormal
@@ -1766,13 +1608,30 @@ bool mg_init_3d_demo(mg_vulkan* v, mg_swapchain* sc) {
             .shadowlike           = false
         };
         v->pipelines[PIPELINE_VOXELIZE] = mg_pipeline_create(v->device, &voxelisePipeDesc, VK_NULL_HANDLE);
+        vkDestroyShaderModule(v->device, voxelizeVertMod, NULL);
+        vkDestroyShaderModule(v->device, voxelizeFragMod, NULL);
+#endif
+    
+    mg_pipe_decl_io(3, 0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_SHADER_STAGE_FRAGMENT_BIT);
+    mg_pipe_decl_io(3, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_SHADER_STAGE_FRAGMENT_BIT);
+    mg_pipe_decl_io(3, 2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_SHADER_STAGE_FRAGMENT_BIT);
+    mg_pipe_layout_io(3);
+
+    v->voxelRadiance.VoxelizeLayout = mg_pipe_layout(sizeof(mg_object_push_constants),VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT);
+    
+    mg_pipe_new(VK_FORMAT_UNDEFINED,VK_FORMAT_UNDEFINED);
+    mg_pipe_decl_vertex(&vBind,vAttrs,3);
+    mg_pipe_cull(VK_CULL_MODE_NONE);
+    mg_pipe_face(VK_FRONT_FACE_CLOCKWISE, VK_FALSE);
+    
+    v->pipelines[PIPELINE_VOXELIZE] = mg_pipe_create_src("shaders/voxelize.vert","shaders/voxelize.frag");
+    
+
+   
 
     
 
     
-
-    vkDestroyShaderModule(v->device, voxelizeVertMod, NULL);
-    vkDestroyShaderModule(v->device, voxelizeFragMod, NULL);
 
 
 
@@ -1865,7 +1724,7 @@ bool mg_init_3d_demo(mg_vulkan* v, mg_swapchain* sc) {
         v->device,
         v->descriptorPool,
         &v->frameRing,
-        &v->sets[2],
+        &setLayouts[2],
         shadowAndGiWrites,
         2 // <-- On écrit maintenant les 2 bindings !
     );
@@ -1882,7 +1741,7 @@ bool mg_init_3d_demo(mg_vulkan* v, mg_swapchain* sc) {
         { .binding = 1, .type = MG_SLOT_TEXTURE_2D, .imageView = v->defaultNormalTex.view, .sampler = v->defaultNormalTex.sampler },
         { .binding = 2, .type = MG_SLOT_TEXTURE_2D, .imageView = v->defaultOrmTex.view,    .sampler = v->defaultOrmTex.sampler }
     };
-    mg_material_create(v->device, v->descriptorPool, "CubeMire", v->pipelines[PIPELINE_FINAL], &v->sig3D, cubeWrites, 3, &v->cubeMaterial);
+    mg_material_create(v->device, v->descriptorPool, "CubeMire", v->pipelines[PIPELINE_FINAL], layouts[0], &setLayouts[1], cubeWrites, 3, &v->cubeMaterial);
 
     // Matériaux de Sponza
     v->sponza.sponzaMaterialCount = v->sponza.cpu_materialCount;
@@ -1904,7 +1763,7 @@ bool mg_init_3d_demo(mg_vulkan* v, mg_swapchain* sc) {
             { .binding = 2, .type = MG_SLOT_TEXTURE_2D, .imageView = ormTex->view,  .sampler = ormTex->sampler }
         };
 
-        mg_material_create(v->device, v->descriptorPool, cpuMat->name, v->pipelines[PIPELINE_FINAL], &v->sig3D, matWrites, 3, &v->sponza.sponzaMaterials[m]);
+        mg_material_create(v->device, v->descriptorPool, cpuMat->name, v->pipelines[PIPELINE_FINAL], layouts[0], &setLayouts[1], matWrites, 3, &v->sponza.sponzaMaterials[m]);
     }
 
     // 5. Nettoyage RAM CPU
@@ -2076,17 +1935,17 @@ void mg_destroy_3d_demo(mg_vulkan* v) {
 
     // 3. Nettoyer la référence du Matériau et détruire la Signature (PipelineLayout)
     memset(&v->cubeMaterial, 0, sizeof(v->cubeMaterial));
-    mg_signature_destroy(v->device, &v->sig3D);
-    mg_signature_destroy(v->device, &v->voxelRadiance.sigVoxelize);
+   
     v->globalSet = VK_NULL_HANDLE;
 
-    mg_set_layout_destroy(v->device, &v->sets[0]);
-    mg_set_layout_destroy(v->device, &v->sets[1]);
-    mg_set_layout_destroy(v->device, &v->sets[2]);
-    mg_set_layout_destroy(v->device, &v->sets[3]);
+    vkDestroyDescriptorSetLayout(v->device, setLayouts[0], NULL);
+    vkDestroyDescriptorSetLayout(v->device, setLayouts[1], NULL);
+    vkDestroyDescriptorSetLayout(v->device, setLayouts[2], NULL);
+    vkDestroyDescriptorSetLayout(v->device, setLayouts[3], NULL);
     
     vkDestroyPipelineLayout(v->device, v->voxelRadiance.voxelComputePipeLayout, NULL);
-    //vkDestroyPipelineLayout(v->device, v->voxelRadiance.voxelGraphicPipeLayout, NULL);
+    vkDestroyPipelineLayout(v->device, layouts[0], NULL);
+    vkDestroyPipelineLayout(v->device, v->voxelRadiance.VoxelizeLayout, NULL);
     
     vkDestroyDescriptorSetLayout(v->device, v->voxelRadiance.voxelizeSetLayouts[0], NULL);
     vkDestroyDescriptorSetLayout(v->device, v->voxelRadiance.voxelizeSetLayouts[1], NULL);
@@ -2219,7 +2078,7 @@ static inline void mg_drawshadowmap(VkCommandBuffer cmd,mg_vulkan* v,mg_object_p
 
         // C. Dessiner uniquement les primitives opaques dans la Shadow Map
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->pipelines[PIPELINE_SHADOWMAP]);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->sig3D.pipelineLayout,
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layouts[0],
                                 0, 1, &v->globalSet, 1, &globalOffset);
 
         
@@ -2245,7 +2104,7 @@ static inline void mg_drawshadowmap(VkCommandBuffer cmd,mg_vulkan* v,mg_object_p
                         ? v->sponza.sponzaMaterials[matIdx].materialSet   // <-- Remplace '.set' par le nom exact de ton champ VkDescriptorSet
                         : v->cubeMaterial.materialSet;
 
-                    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->sig3D.pipelineLayout,
+                    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layouts[0],
                                             1, 1, &matSet, 0, NULL);
                     objPC.params[3] = 0.5f;
                     last_matIdx = matIdx;
@@ -2254,7 +2113,7 @@ static inline void mg_drawshadowmap(VkCommandBuffer cmd,mg_vulkan* v,mg_object_p
 
             // 3. Push constants + Draw
             memcpy(objPC.model, part->model, sizeof(float) * 16);
-            vkCmdPushConstants(cmd, v->sig3D.pipelineLayout,
+            vkCmdPushConstants(cmd, layouts[0],
                             VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                             0, sizeof(ObjectPushConstants), &objPC);
 
@@ -2296,7 +2155,7 @@ void mg_init_voxel_descriptors(mg_vulkan* v)
 {
     // 1. Allocation des sets
     VkDescriptorSetLayout layouts[17];
-    layouts[0] = v->sets[3].handle; // Set 2 pour PIPELINE_VOXELIZE
+    layouts[0] = setLayouts[3]; // Set 2 pour PIPELINE_VOXELIZE
     for (int i = 1; i < 17; i++) {
         layouts[i] = v->voxelRadiance.voxelComputeSetLayout; // 2 sets bounce + 14 sets mipmap
     }
@@ -2463,11 +2322,11 @@ void mg_record_voxel_gi(VkCommandBuffer cmd, mg_vulkan *v,
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->pipelines[PIPELINE_VOXELIZE]);
     
     // CORRECTION 1 : On utilise v->sigVoxelize.pipelineLayout partout ici
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->voxelRadiance.sigVoxelize.pipelineLayout, 0, 1, &v->globalSet, 1, &DynamicOffsets);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->voxelRadiance.VoxelizeLayout, 0, 1, &v->globalSet, 1, &DynamicOffsets);
     // Set 2 : Shadow Map (avec v->sigVoxelize.pipelineLayout et &v->shadowSets[curr])
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->voxelRadiance.sigVoxelize.pipelineLayout, 2, 1, &v->shadowSets[curr], 0, NULL);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->voxelRadiance.VoxelizeLayout, 2, 1, &v->shadowSets[curr], 0, NULL);
     // CORRECTION 2 : voxelizeWriteSet est sur le Set 3 (et non le Set 2)
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->voxelRadiance.sigVoxelize.pipelineLayout, 3, 1, &v->voxelRadiance.voxelizeWriteSet, 0, NULL);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->voxelRadiance.VoxelizeLayout, 3, 1, &v->voxelRadiance.voxelizeWriteSet, 0, NULL);
 
     mg_voxelize_push_constants pushed_constant = {
         .color = { 1.0f, 1.0f, 1.0f, 1.0f },
@@ -2487,7 +2346,7 @@ void mg_record_voxel_gi(VkCommandBuffer cmd, mg_vulkan *v,
                                 : &v->cubeMaterial;
 
                 // CORRECTION 1 bis : v->sigVoxelize.pipelineLayout ici aussi
-                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->voxelRadiance.sigVoxelize.pipelineLayout,
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->voxelRadiance.VoxelizeLayout,
                                         1, 1, &mat->materialSet, 0, NULL);
                 last_matIdx = matIdx;
             }
@@ -2497,7 +2356,7 @@ void mg_record_voxel_gi(VkCommandBuffer cmd, mg_vulkan *v,
             // CORRECTION 1 ter : v->sigVoxelize.pipelineLayout ici aussi
             vkCmdPushConstants(
                 cmd,
-                v->voxelRadiance.sigVoxelize.pipelineLayout,
+                v->voxelRadiance.VoxelizeLayout,
                 VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                 0,
                 sizeof(mg_voxelize_push_constants),
@@ -2596,7 +2455,7 @@ void mg_vulkan_next_frame(uint32_t win_width, uint32_t win_height) {
     uint32_t globalOffset = 0;
     mg_global_frame_ubo* ubo = MG_RING_PUSH_UBO(&v->frameRing, mg_global_frame_ubo, &globalOffset);
     mg_object_push_constants objPC = { .color = { 1.0f, 1.0f, 1.0f, 1.0f } };
-    sn_Interface* itf = mg_get();
+    
                                           
     // 5. Préparation UI & Enregistrement des commandes dans frame->commandBuffer
     mg_tick();
@@ -2656,15 +2515,7 @@ void mg_vulkan_next_frame(uint32_t win_width, uint32_t win_height) {
     }
 
 
-    VkClearValue clearColor = { .color = {{ 0.10f, 0.11f, 0.13f, 1.0f }} }; // Fond gris foncé
-    VkRenderingAttachmentInfo colorAttachment = {
-        .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-        .imageView = sc->swapchainImageViews[imageIndex],
-        .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-        .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
-        .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
-        .clearValue = clearColor
-    };
+    
    
 
     /*
@@ -2725,28 +2576,13 @@ void mg_vulkan_next_frame(uint32_t win_width, uint32_t win_height) {
 
     // Supprime mg_texture_transition(cmd, &v->depthTex, ...); !
 
-    VkRenderingAttachmentInfo depthAttachment = {
-        .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-        .imageView = sc->depthImageView,
-        .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-        .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
-        .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
-        .clearValue = { .depthStencil = { 1.0f, 0 } }
-    };
-    VkRenderingInfo renderingInfo = {
-        .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
-        .renderArea = { {0, 0}, sc->swapchainExtent },
-        .layerCount = 1,
-        .colorAttachmentCount = 1,
-        .pColorAttachments = &colorAttachment,
-        .pDepthAttachment = &depthAttachment
-    };
+    
     
     
     
     // 1. Vue depuis le soleil (ex: posé à 25m dans la direction du soleil, regardant l'origine)
    
-
+    sn_Interface* itf = mg_get();
     // Calcul du vecteur unité pointant VERS le soleil (convention de ton fragment shader)
     float cosEl = cosf(s_sunElevation);
     float sunDir[3] = {
@@ -2783,7 +2619,10 @@ void mg_vulkan_next_frame(uint32_t win_width, uint32_t win_height) {
         
 
         float aspect = (float)sc->swapchainExtent.width / (float)sc->swapchainExtent.height;
-        mg_mat4_perspective_vk(ubo->proj, 1.0472f, aspect, 0.1f, 100.0f); // FOV 60°
+        static float fov = 1.0472f;
+        static float base = 1.0f;
+        
+        mg_mat4_perspective_vk(ubo->proj, base, fov, aspect, 0.1f, 100.0f); // FOV 60°
         float eye[3] = { 0.0f, 0.6f, 2.4f }, center[3] = { 0.0f, 0.0f, 0.0f }, vup[3] = { 0.0f, 1.0f, 0.0f };
         mg_mat4_look_at(ubo->view, eye, center, vup);
 
@@ -2822,6 +2661,10 @@ void mg_vulkan_next_frame(uint32_t win_width, uint32_t win_height) {
         if (itf->Keys[30].pressed) right -= 1.0f;
         if (itf->Keys[46].pressed) up    -= 1.0f;
         if (itf->Keys[18].pressed) up    += 1.0f;
+        if (itf->Keys[0x4A].pressed) fov    -= 0.001f;
+        if (itf->Keys[0x4E].pressed) fov    += 0.001f;
+        if (itf->Keys[0x35].pressed) base    -= 0.001f;
+        if (itf->Keys[0x37].pressed) base    += 0.001f;
 
     //Je peux bloquer le mouvement de la souris en appuyant sur la barre d'espace
         static bool spacetoggle = false;
@@ -2848,11 +2691,38 @@ void mg_vulkan_next_frame(uint32_t win_width, uint32_t win_height) {
     uint32_t curr = v->FrameCounter % 2;
     mg_drawshadowmap(cmd,v,objPC,globalOffset);
     mg_record_voxel_gi(cmd, v, v->FrameCounter, globalOffset,&pass3D,&objPC);
-    mg_render_begin_pass(&pass3D, cmd, v->sig3D.pipelineLayout, v->globalSet, globalOffset);
+    mg_render_begin_pass(&pass3D, cmd, layouts[0], v->globalSet, globalOffset);
 
     // 3. Passe PBR finale -> lit uShadowMap + voxelRadiance[curr]
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->sig3D.pipelineLayout,
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layouts[0],
                             2, 1, &v->shadowSets[curr], 0, NULL);
+    
+    VkClearValue clearColor = { .color = {{ 0.10f, 0.11f, 0.13f, 1.0f }} }; // Fond gris foncé
+    VkRenderingAttachmentInfo colorAttachment = {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+        .imageView = sc->swapchainImageViews[imageIndex],
+        .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, //VK_ATTACHMENT_LOAD_OP_CLEAR, 
+        .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+        .clearValue = clearColor
+    };
+    
+    VkRenderingAttachmentInfo depthAttachment = {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+        .imageView = sc->depthImageView,
+        .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+        .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+        .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+        .clearValue = { .depthStencil = { 1.0f, 0 } }
+    };
+    VkRenderingInfo renderingInfo = {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+        .renderArea = { {0, 0}, sc->swapchainExtent },
+        .layerCount = 1,
+        .colorAttachmentCount = 1,
+        .pColorAttachments = &colorAttachment,
+        .pDepthAttachment = &depthAttachment
+    };
     
     vkCmdBeginRendering(cmd, &renderingInfo);
 
@@ -2873,7 +2743,7 @@ void mg_vulkan_next_frame(uint32_t win_width, uint32_t win_height) {
         vkCmdDraw(cmd, 6, 1, 0, 0);
 
 
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->sig3D.pipelineLayout,
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layouts[0],
                     2, 1, &v->shadowSets[curr], 0, NULL);
 
             /*sn_Interface* itf = mg_get();
@@ -2920,7 +2790,7 @@ void mg_vulkan_next_frame(uint32_t win_width, uint32_t win_height) {
         
         //vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->pipelines[PIPELINE_ALPHA]);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->pipelines[PIPELINE_FINAL]);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->sig3D.pipelineLayout, 
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layouts[0], 
         0, 1, &v->globalSet, 1, &globalOffset);
         
         //mg_drawscene(cmd,v,&pass3D,objPC);
@@ -2962,7 +2832,7 @@ void mg_vulkan_next_frame(uint32_t win_width, uint32_t win_height) {
 
             vkCmdPushConstants(
                 cmd,
-                v->sig3D.pipelineLayout,
+                layouts[0],
                 VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                 0,
                 sizeof(ObjectPushConstants),
@@ -3012,7 +2882,7 @@ void mg_vulkan_next_frame(uint32_t win_width, uint32_t win_height) {
 
             vkCmdPushConstants(
                 cmd,
-                v->sig3D.pipelineLayout,
+                layouts[0],
                 VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                 0,
                 sizeof(ObjectPushConstants),
@@ -3039,7 +2909,7 @@ void mg_vulkan_next_frame(uint32_t win_width, uint32_t win_height) {
         objPC.params[1] = 50.0f;
         vkCmdPushConstants(
                 cmd,
-                v->sig3D.pipelineLayout,
+                layouts[0],
                 VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                 0,
                 sizeof(ObjectPushConstants),

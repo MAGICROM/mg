@@ -39,7 +39,7 @@ bool mg_mesh_create(
     mg_mesh* outMesh
 ) {
     if (!heap || !vertices || !indices || !outMesh) return false;
-    memset(outMesh, 0, sizeof(mg_mesh));
+    
 
     VkDeviceSize vbSize = sizeof(mg_vertex_3d) * vertexCount;
     VkDeviceSize ibSize = sizeof(uint32_t) * indexCount;
@@ -157,9 +157,9 @@ void mg_mat4_rotate_x(float out[16], float a) {
     out[6] = s;  out[10] = c;
 }
 
-void mg_mat4_perspective_vk(float out[16], float fovYRad, float aspect, float nearZ, float farZ) {
+void mg_mat4_perspective_vk(float out[16], float base, float fovYRad, float aspect, float nearZ, float farZ) {
     memset(out, 0, 16 * sizeof(float));
-    float f = 1.0f / tanf(fovYRad * 0.5f);
+    float f = base / tanf(fovYRad * 0.5f);
     out[0]  = f / aspect;
     out[5]  = -f; // Inversion de l'axe Y propre à Vulkan
     out[10] = farZ / (nearZ - farZ);
@@ -972,6 +972,10 @@ bool mg_mesh_load_scene(mg_gpu_heap* heap, const char* path, mg_scene_part** out
         cgltf_node_transform_world(node, worldMat);
 
         for (cgltf_size p = 0; p < node->mesh->primitives_count; p++) {
+            //On clear les scenes part
+            memset(&parts[count], 0, sizeof(mg_scene_part));
+            bool start_aabb = true;
+
             cgltf_primitive* prim = &node->mesh->primitives[p];
             cgltf_accessor *posAcc = NULL, *normAcc = NULL, *uvAcc = NULL;
 
@@ -991,6 +995,7 @@ bool mg_mesh_load_scene(mg_gpu_heap* heap, const char* path, mg_scene_part** out
 
             for (uint32_t i = 0; i < vCount; i++) {
                 cgltf_accessor_read_float(posAcc, i, verts[i].pos, 3);
+                
                 if (normAcc) cgltf_accessor_read_float(normAcc, i, verts[i].normal, 3);
                 else         { verts[i].normal[0] = 0.0f; verts[i].normal[1] = 1.0f; verts[i].normal[2] = 0.0f; }
 
@@ -1236,6 +1241,7 @@ bool mg_scene_load(mg_gpu_heap* bufferHeap, const char* path, mg_loaded_scene* o
     
     mg_scene_part* parts_opaque = malloc(sizeof(mg_scene_part) * (total_node - first_alpha));
     mg_scene_part* parts_transparent = malloc(sizeof(mg_scene_part) * first_alpha);
+    mg_scene_part* parts_edited = NULL;
     
     for (cgltf_size n = 0; n < data->nodes_count; n++) {
         cgltf_node* node = &data->nodes[n];
@@ -1246,6 +1252,15 @@ bool mg_scene_load(mg_gpu_heap* bufferHeap, const char* path, mg_loaded_scene* o
 
         for (cgltf_size p = 0; p < node->mesh->primitives_count; p++) {
             cgltf_primitive* prim = &node->mesh->primitives[p];
+
+            if(prim && prim->material)
+                if (!prim->material->has_transmission)
+                        parts_edited = &parts_opaque[outScene->partCount0];
+                    else
+                        parts_edited = &parts_transparent[outScene->partCount1];
+            bool start_aabb = true;
+            memset(parts_edited, 0, sizeof(mg_scene_part));
+
             cgltf_accessor *posAcc = NULL, *normAcc = NULL, *uvAcc = NULL;
 
             for (cgltf_size a = 0; a < prim->attributes_count; a++) {
@@ -1267,6 +1282,25 @@ bool mg_scene_load(mg_gpu_heap* bufferHeap, const char* path, mg_loaded_scene* o
 
             for (uint32_t i = 0; i < vCount; i++) {
                 cgltf_accessor_read_float(posAcc, i, verts[i].pos, 3);
+                if(start_aabb)
+                {
+                    (*parts_edited).aa[0] = verts[i].pos[0];
+                    (*parts_edited).aa[1] = verts[i].pos[1];
+                    (*parts_edited).aa[2] = verts[i].pos[2];
+                    (*parts_edited).bb[0] = verts[i].pos[0];
+                    (*parts_edited).bb[1] = verts[i].pos[1];
+                    (*parts_edited).bb[2] = verts[i].pos[2];
+                    start_aabb = false;
+                }
+                else
+                {
+                    if(verts[i].pos[0] < (*parts_edited).aa[0])(*parts_edited).aa[0] = verts[i].pos[0];
+                    if(verts[i].pos[1] < (*parts_edited).aa[1])(*parts_edited).aa[1] = verts[i].pos[1];
+                    if(verts[i].pos[2] < (*parts_edited).aa[2])(*parts_edited).aa[2] = verts[i].pos[2];
+                    if(verts[i].pos[0] > (*parts_edited).bb[0])(*parts_edited).bb[0] = verts[i].pos[0];
+                    if(verts[i].pos[1] > (*parts_edited).bb[1])(*parts_edited).bb[1] = verts[i].pos[1];
+                    if(verts[i].pos[2] > (*parts_edited).bb[2])(*parts_edited).bb[2] = verts[i].pos[2];
+                }
                 if (normAcc) cgltf_accessor_read_float(normAcc, i, verts[i].normal, 3);
                 else         { verts[i].normal[0] = 0.0f; verts[i].normal[1] = 1.0f; verts[i].normal[2] = 0.0f; }
 

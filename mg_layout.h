@@ -67,8 +67,8 @@ void mg_set_layout_destroy(VkDevice device, mg_set_layout* setLayout);
 VkDescriptorSet mg_descriptor_create(
     VkDevice device,
     VkDescriptorPool pool,
-    mg_frame_ring* ring, // Optionnel (utilisé si buffer == NULL sur un DYNAMIC_UBO)
-    const mg_set_layout* setLayout,
+    mg_frame_ring* ring,
+    const VkDescriptorSetLayout* p_setLayout,
     const mg_binding_write* writes,
     uint32_t writeCount
 );

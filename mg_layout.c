@@ -109,7 +109,7 @@ VkDescriptorSet mg_descriptor_create(
     VkDevice device,
     VkDescriptorPool pool,
     mg_frame_ring* ring,
-    const mg_set_layout* setLayout,
+    const VkDescriptorSetLayout* p_setLayout,
     const mg_binding_write* writes,
     uint32_t writeCount
 ) {
@@ -117,7 +117,7 @@ VkDescriptorSet mg_descriptor_create(
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
         .descriptorPool = pool,
         .descriptorSetCount = 1,
-        .pSetLayouts = &setLayout->handle
+        .pSetLayouts = p_setLayout
     };
 
     VkDescriptorSet set = VK_NULL_HANDLE;
@@ -140,10 +140,10 @@ bool mg_create_pipelayout(
     memset(outSignature, 0, sizeof(mg_pipeline_signature));
     if (setCount > MG_MAX_DESCRIPTOR_SETS) return false;
 
-    VkDescriptorSetLayout rawLayouts[MG_MAX_DESCRIPTOR_SETS] = { 0 };
+    VkDescriptorSetLayout internalsetLayouts[MG_MAX_DESCRIPTOR_SETS] = { 0 };
     for (uint32_t i = 0; i < setCount; i++) {
         outSignature->sets[i] = setLayouts[i];
-        rawLayouts[i] = setLayouts[i].handle;
+        internalsetLayouts[i] = setLayouts[i].handle;
     }
     outSignature->setCount = setCount;
 
@@ -156,7 +156,7 @@ bool mg_create_pipelayout(
     VkPipelineLayoutCreateInfo pipeLayoutInfo = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
         .setLayoutCount = setCount,
-        .pSetLayouts = (setCount > 0) ? rawLayouts : NULL,
+        .pSetLayouts = (setCount > 0) ? internalsetLayouts : NULL,
         .pushConstantRangeCount = (pushConstantBytes > 0) ? 1 : 0,
         .pPushConstantRanges = (pushConstantBytes > 0) ? &pushRange : NULL
     };
@@ -212,7 +212,7 @@ bool mg_layout_build(
         return false;
     }
 
-    VkDescriptorSet set = mg_descriptor_create(device, pool, ring, &setLayout, writes, slotCount);
+    VkDescriptorSet set = mg_descriptor_create(device, pool, ring, &setLayout.handle, writes, slotCount);
     if (set == VK_NULL_HANDLE) {
         mg_set_layout_destroy(device, &setLayout);
         free(descs); free(writes);

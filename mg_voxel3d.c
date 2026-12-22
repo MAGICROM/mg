@@ -1,4 +1,5 @@
 #include "mg_voxel3d.h"
+#include <string.h>
 
 void mg_create_voxel_texture3d(
     VkDevice device,

@@ -1,3 +1,4 @@
+#include "mg_vulkan.h"
 #include "mg_gpu_heap.h"
 #include <string.h>
 #include <stdio.h>
@@ -458,5 +459,160 @@ bool mg_heap_init_for_textures(mg_gpu_heap* heap, VkPhysicalDevice physDev, VkDe
     }
 
     return true;
+}
+
+void mg_immediate_submit(mg_vulkan* v, void (*record_fn)(VkCommandBuffer cmd, void* userData), void* userData) {
+    VkCommandBufferAllocateInfo allocInfo = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        .commandPool = v->commandPool,
+        .commandBufferCount = 1
+    };
+    VkCommandBuffer cmd;
+    vkAllocateCommandBuffers(v->device, &allocInfo, &cmd);
+
+    VkCommandBufferBeginInfo beginInfo = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
+    };
+    vkBeginCommandBuffer(cmd, &beginInfo);
+    
+    record_fn(cmd, userData); // Enregistre la copie (Buffer ou Image)
+    
+    vkEndCommandBuffer(cmd);
+
+    VkCommandBufferSubmitInfo cmdInfo = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+        .commandBuffer = cmd
+    };
+    VkSubmitInfo2 submitInfo = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+        .commandBufferInfoCount = 1,
+        .pCommandBufferInfos = &cmdInfo
+    };
+
+    vkQueueSubmit2(v->graphicsQueue, 1, &submitInfo, VK_NULL_HANDLE);
+    vkQueueWaitIdle(v->graphicsQueue); // Attente uniquement au chargement initial !
+
+    vkFreeCommandBuffers(v->device, v->commandPool, 1, &cmd);
+}
+
+void helper_record_buffer_copy(VkCommandBuffer cmd, void* userData) {
+    BufferCopyCtx* ctx = (BufferCopyCtx*)userData;
+    VkBufferCopy region = { .srcOffset = 0, .dstOffset = 0, .size = ctx->size };
+    vkCmdCopyBuffer(cmd, ctx->src, ctx->dst, 1, &region);
+}
+
+bool mg_vram_create_buffer(mg_vulkan* v, const void* data, VkDeviceSize size,
+                           VkBufferUsageFlags usage, VkBuffer* outVramBuffer) {
+    // 1. Créer le buffer final dans la VRAM rapide (DEVICE_LOCAL)
+    if (!mg_heap_create_buffer(&v->vramHeap, size, usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                               outVramBuffer, NULL, NULL)) {
+        return false;
+    }
+
+    // 2. Créer un buffer temporaire de staging dans le tas partagé CPU->GPU
+    VkBuffer stagingBuf;
+    void* mapped = NULL;
+    // (Note : On utilise un tas de staging dédié aux chargements pour ne pas toucher au frameRing)
+    if (!mg_heap_create_buffer(&v->stagingLoadHeap, size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                               &stagingBuf, NULL, &mapped)) {
+        return false;
+    }
+
+    // 3. Copie CPU -> Staging -> VRAM GPU
+    memcpy(mapped, data, (size_t)size);
+
+    BufferCopyCtx ctx = { .src = stagingBuf, .dst = *outVramBuffer, .size = size };
+    mg_immediate_submit(v, helper_record_buffer_copy, &ctx);
+
+    // 4. Nettoyage immédiat du staging temporaire !
+    vkDestroyBuffer(v->device, stagingBuf, NULL);
+    mg_heap_reset(&v->stagingLoadHeap);
+    return true;
+}
+
+void helper_record_image_copy(VkCommandBuffer cmd, void* userData) {
+    ImageCopyCtx* ctx = (ImageCopyCtx*)userData;
+
+    // A. Transition UNDEFINED -> TRANSFER_DST_OPTIMAL
+    VkImageMemoryBarrier2 toTransfer = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+        .srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+        .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+        .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        .image = ctx->dstImage,
+        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 }
+    };
+    VkDependencyInfo dep1 = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &toTransfer };
+    vkCmdPipelineBarrier2(cmd, &dep1);
+
+    // B. Copie Staging Buffer -> Texture VRAM
+    VkBufferImageCopy region = {
+        .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+        .imageExtent = { ctx->width, ctx->height, 1 }
+    };
+    vkCmdCopyBufferToImage(cmd, ctx->srcBuffer, ctx->dstImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+
+    // C. Transition TRANSFER_DST_OPTIMAL -> SHADER_READ_ONLY_OPTIMAL
+    VkImageMemoryBarrier2 toShader = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+        .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+        .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+        .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+        .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        .image = ctx->dstImage,
+        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 }
+    };
+    VkDependencyInfo dep2 = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &toShader };
+    vkCmdPipelineBarrier2(cmd, &dep2);
+}
+//-----------------------------------------------------------------------------
+bool mg_vram_create_texture(mg_vulkan* v, const void* rgbaPixels, uint32_t width, uint32_t height,
+                            VkImage* outImage, VkImageView* outView) {
+    VkDeviceSize size = (VkDeviceSize)width * height * 4;
+
+    // 1. Créer la VkImage et l'attacher à vramHeap (DEVICE_LOCAL)
+    VkImageCreateInfo imgInfo = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .imageType = VK_IMAGE_TYPE_2D,
+        .format = VK_FORMAT_R8G8B8A8_UNORM,
+        .extent = { width, height, 1 },
+        .mipLevels = 1, .arrayLayers = 1,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED
+    };
+    if (vkCreateImage(v->device, &imgInfo, NULL, outImage) != VK_SUCCESS) return false;
+    if (!mg_heap_bind_image(&v->vramHeap, *outImage, NULL)) return false;
+
+    // 2. Upload via stagingLoadHeap
+    VkBuffer stagingBuf;
+    void* mapped = NULL;
+    if (!mg_heap_create_buffer(&v->stagingLoadHeap, size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                               &stagingBuf, NULL, &mapped)) return false;
+
+    memcpy(mapped, rgbaPixels, (size_t)size);
+
+    ImageCopyCtx ctx = { .srcBuffer = stagingBuf, .dstImage = *outImage, .width = width, .height = height };
+    mg_immediate_submit(v, helper_record_image_copy, &ctx);
+
+    vkDestroyBuffer(v->device, stagingBuf, NULL);
+    mg_heap_reset(&v->stagingLoadHeap);
+
+    // 3. Créer l'ImageView prête à être donnée à mg_layout_slot !
+    VkImageViewCreateInfo viewInfo = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+        .image = *outImage,
+        .viewType = VK_IMAGE_VIEW_TYPE_2D,
+        .format = VK_FORMAT_R8G8B8A8_UNORM,
+        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 }
+    };
+    return vkCreateImageView(v->device, &viewInfo, NULL, outView) == VK_SUCCESS;
 }
 

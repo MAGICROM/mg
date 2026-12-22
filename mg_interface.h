@@ -1,6 +1,13 @@
 #ifndef SN_INTERFACE_H
 #define SN_INTERFACE_H 2026 //3 Decembre
 
+enum soundmessage
+{
+	msg_stop = 0, //quit driver
+	msg_play, //joue un son	 ptr = uint32_t*
+	msg_music //lis une musique ptr =  char*
+};
+
 #define DELAY_FAST 0.15f
 
 #include <stdbool.h>
@@ -66,6 +73,8 @@ typedef struct sn_Interface
 	unsigned short destHeight;
 	
 	bool resizing;
+	void (*callbackdown_fn)(void *arg);
+	void (*callbackup_fn)(void *arg);
 }sn_Interface;
 
 sn_Interface *mg_tick(void);
@@ -221,7 +230,8 @@ bool mg_key(RAWINPUT* raw) {
         input_pressed(&sn_interface.Keys[code], sn_interface.c_start);
         return false;
     } else {
-        return input_released(&sn_interface.Keys[code], sn_interface.c_start);
+        if(sn_interface.callbackup_fn)sn_interface.callbackup_fn((void*)&code);
+		return input_released(&sn_interface.Keys[code], sn_interface.c_start);
     }
 }
 void mg_mouse(RAWINPUT* raw){

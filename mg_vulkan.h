@@ -1,5 +1,21 @@
 #ifndef MG_VULKAN_H
 #define MG_VULKAN_H
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef _WIN32
+    #define WIN32_LEAN_AND_MEAN
+    #include <windows.h>
+    void mg_vulkan_attach_win32(HWND hwnd);
+    #define VK_USE_PLATFORM_WIN32_KHR
+#elif defined(__linux__)
+    #define VK_USE_PLATFORM_WAYLAND_KHR
+#endif
+
 // mg_vulkan.h
 #include <vulkan/vulkan.h>
 
@@ -74,19 +90,18 @@ typedef struct mg_vulkan_instance{
     mg_gpu_heap         uploadHeap;
     mg_gpu_heap         sponzaTextureHeap; 
     mg_gpu_heap         meshHeap;
+    
     mg_frame_ring       frameRing;
-
     mg_frame_data       frames[MAX_FRAMES_IN_FLIGHT];
     uint32_t            currentFrame;
     
     mg_shader_layout    tvLayout;
     
-    mg_set_layout       sets[16];
+    //mg_set_layout       sets[16];
     VkPipeline          pipelines[16]; //[]
     VkPipeline          dead_pipeline;
     VkDescriptorSet     globalSet;
     VkDescriptorSet     shadowSets[2];
-    mg_pipeline_signature   sig3D;
 
     //TV Test
     VkImage             tvImage;
@@ -144,15 +159,13 @@ typedef struct ImageCopyContexte{
     uint32_t width, height;
 } ImageCopyCtx;
 
-mg_vulkan* mg_get_vulkan(void);
-mg_swapchain* mg_get_swapchain(void);
+mg_vulkan*      mg_get_vulkan(void);
+mg_swapchain*   mg_get_swapchain(void);
+VkDevice        mg_get_device(void); 
+
 
 void mg_vulkan_open(void);
 void mg_vulkan_close(void);
-
-#ifdef _WIN32
-void mg_vulkan_attach_win32(HWND hwnd);
-#endif
 
 static void mg_vulkan_device_and_pool(mg_vulkan* v);
 
@@ -166,7 +179,7 @@ void mg_vulkan_next_frame(uint32_t w,uint32_t h);
 void mg_create_depth_buffer(mg_vulkan* v, mg_swapchain* sc);
 void mg_destroy_depth_buffer(mg_vulkan* v, mg_swapchain* sc);
 
-static void mg_immediate_submit(mg_vulkan* v, void (*record_fn)(VkCommandBuffer cmd, void* userData), void* userData);
+void mg_immediate_submit(mg_vulkan* v, void (*record_fn)(VkCommandBuffer cmd, void* userData), void* userData);
 bool mg_vram_create_buffer(mg_vulkan* v, const void* data, VkDeviceSize size,
                            VkBufferUsageFlags usage, VkBuffer* outVramBuffer);
 bool mg_vram_create_texture(mg_vulkan* v, const void* rgbaPixels, uint32_t width, uint32_t height,
@@ -175,6 +188,15 @@ bool mg_vram_create_texture(mg_vulkan* v, const void* rgbaPixels, uint32_t width
 void mg_frames_create(mg_vulkan* v);
 void mg_frames_destroy(mg_vulkan* v);
 
+void mg_immediate_submit(mg_vulkan* v, 
+                                void (*record_fn)(VkCommandBuffer cmd, void* userData), 
+                                void* userData);
+void helper_record_buffer_copy(VkCommandBuffer cmd, void* userData);
+bool mg_vram_create_buffer(mg_vulkan* v, const void* data, VkDeviceSize size,
+                           VkBufferUsageFlags usage, VkBuffer* outVramBuffer);
+void helper_record_image_copy(VkCommandBuffer cmd, void* userData);
+bool mg_vram_create_texture(mg_vulkan* v, const void* rgbaPixels, uint32_t width, uint32_t height,
+                            VkImage* outImage, VkImageView* outView);
 #endif
 
 

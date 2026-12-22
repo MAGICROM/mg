@@ -60,7 +60,8 @@ bool mg_material_create(
     VkDescriptorPool pool,
     const char* name,
     VkPipeline pipeline,
-    const mg_pipeline_signature* signature, // Utilise signature->sets[1] pour le matériau
+    const VkPipelineLayout pipelinelayout,
+    const VkDescriptorSetLayout* p_descriptorlayout,
     const mg_binding_write* resources,
     uint32_t resourceCount,
     mg_material* outMat

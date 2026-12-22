@@ -7,12 +7,13 @@ bool mg_material_create(
     VkDescriptorPool pool,
     const char* name,
     VkPipeline pipeline,
-    const mg_pipeline_signature* signature,
+    const VkPipelineLayout pipelinelayout,
+    const VkDescriptorSetLayout* p_descriptorlayout,
     const mg_binding_write* resources,
     uint32_t resourceCount,
     mg_material* outMat
 ) {
-    if (!outMat || !signature || pipeline == VK_NULL_HANDLE) return false;
+    if (!outMat || pipeline == VK_NULL_HANDLE) return false;
     memset(outMat, 0, sizeof(mg_material));
 
     if (name) {
@@ -20,19 +21,19 @@ bool mg_material_create(
     }
 
     outMat->pipeline = pipeline;
-    outMat->pipelineLayout = signature->pipelineLayout;
+    outMat->pipelineLayout = pipelinelayout;
 
     // Si la signature possède un Set 1 (matériau), on l'instancie avec les ressources fournies
-    if (signature->setCount > 1 && signature->sets[1].handle != VK_NULL_HANDLE) {
-        outMat->materialSet = mg_descriptor_create(
-            device, pool, NULL,
-            &signature->sets[1],
-            resources, resourceCount
-        );
-        if (outMat->materialSet == VK_NULL_HANDLE) {
-            return false;
-        }
+   
+    outMat->materialSet = mg_descriptor_create(
+        device, pool, NULL,
+        p_descriptorlayout,
+        resources, resourceCount
+    );
+    if (outMat->materialSet == VK_NULL_HANDLE) {
+        return false;
     }
+   
 
     return true;
 }

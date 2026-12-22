@@ -53,6 +53,8 @@ add_executable(${PROJECT_NAME}
     mg_mesh.c
     mg_gui.cpp
     mg_voxel3d.c
+    mg_audio.c
+    mg_soundandmusic.c
 )
 
 target_include_directories(${PROJECT_NAME} PRIVATE
@@ -111,10 +113,27 @@ FetchContent_MakeAvailable(stb)
 # Ajoute simplement le dossier téléchargé aux includes de ton exécutable
 target_include_directories(${PROJECT_NAME} PRIVATE ${stb_SOURCE_DIR})
 
+# ==============================================================================
+# MiniAudio
+# ==============================================================================
+FetchContent_Declare(
+    miniaudio
+    GIT_REPOSITORY https://github.com/mackron/miniaudio.git
+    GIT_TAG master
+    GIT_SHALLOW TRUE
+)
+
+FetchContent_MakeAvailable(miniaudio)
+
+# Ajoute simplement le dossier téléchargé aux includes de ton exécutable
+target_include_directories(${PROJECT_NAME} PRIVATE 
+                            ${miniaudio_SOURCE_DIR}
+                            ${miniaudio_SOURCE_DIR}/extras/decoders/stb_vorbis)
+
 #==============================================================================
 # SHADERS SPIR-V (GLSL -> .spv)
 #
-find_program(GLSL_VALIDATOR NAMES glslangValidator glslc HINTS "Z:/VulkanSDK/1.3.239.0/Bin")
+find_program(GLSL_VALIDATOR NAMES glslangValidator glslc HINTS "Z:/VulkanSDK/1.4.363.1/Bin")
 
 set(SHADER_SOURCES
     ${PROJECT_SOURCE_DIR}/shaders/quad.vert

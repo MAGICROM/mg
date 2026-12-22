@@ -34,12 +34,22 @@ void                mg_pipe_decl_io_array(uint32_t set, uint32_t bind, uint32_t 
 void                mg_pipe_depth_test(VkBool32 test,VkBool32 write);
 void                mg_pipe_blend(VkBool32 doit);
 void                mg_pipe_cull(VkCullModeFlags flags);
+void                mg_pipe_face(VkFrontFace face,VkBool32 shadowbias);
 VkPipelineLayout    mg_layout();
 VkPipelineLayout    mg_pipe_layout(uint32_t pushConstantBytes,VkShaderStageFlags pushStages);
 VkPipeline          mg_pipe_create_src(const char *vertsrc,const char *fragsrc);
 VkPipeline          mg_pipe_create(VkShaderModule vert,VkShaderModule frag);
 VkDescriptorSet     mg_pipe_set_ubo(uint32_t set,uint32_t binding,VkDescriptorPool descriptorPool,VkBuffer buffer,VkDeviceSize size);
+//Return a set layout by his number
 VkDescriptorSetLayout mg_descriptor_layout(uint32_t n);
+//Create a set layout by his number
+VkDescriptorSetLayout mg_pipe_layout_io(uint32_t set);
+
+void mg_pipe_destroy_io(uint32_t set);
+void mg_pipe_destroy_layout(uint32_t set);
+void mg_pipe_destroy(uint32_t set);
+void mg_pipe_free_io(VkDescriptorPool descriptorPool,uint32_t set);
+
 
 
 /*

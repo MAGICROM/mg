@@ -9,6 +9,49 @@
 #include <ctype.h>
 
 #include "decomp_dream.h"
+//#include "mg_utils.h"
+
+int ctz64_debruijn(uint64_t x) {
+    // Table précalculée pour la constante 0x03F79D71B4CB0A89
+    static const int table[64] = {
+         0, 47,  1, 56, 48, 27,  2, 60,
+        57, 49, 41, 37, 28, 16,  3, 61,
+        54, 58, 35, 52, 50, 42, 21, 44,
+        38, 32, 29, 23, 17, 11,  4, 62,
+        46, 55, 26, 59, 40, 36, 15, 53,
+        34, 51, 20, 43, 31, 22, 10, 45,
+        25, 39, 14, 33, 19, 30,  9, 24,
+        13, 18,  8, 12,  7,  6,  5, 63
+    };
+
+    // Isolation du LSB + Multiplication 64 bits + Extraction des 6 bits de poids fort
+    return table[((uint64_t)((x & -x) * 0x03F79D71B4CB0A89ULL)) >> 58];
+}
+int clz64_debruijn(uint64_t x) {
+    // Table précalculée donnant directement le nombre de zéros en tête (0 à 63)
+    // pour la constante 0x03F79D71B4CB0A89ULL après étalement des bits
+    static const int table[64] = {
+        63, 16, 62,  7, 15, 36, 61,  3,
+         6, 14, 22, 26, 35, 47, 60,  2,
+         9,  5, 28, 11, 13, 21, 42, 19,
+        25, 31, 34, 40, 46, 52, 59,  1,
+        17,  8, 37,  4, 23, 27, 48, 10,
+        29, 12, 43, 20, 32, 41, 53, 18,
+        38, 24, 49, 30, 44, 33, 54, 39,
+        50, 45, 55, 51, 56, 57, 58,  0
+    };
+
+    // 1. Étalement du bit à 1 le plus à gauche sur tous les bits à sa droite (6 étapes)
+    x |= x >> 1;
+    x |= x >> 2;
+    x |= x >> 4;
+    x |= x >> 8;
+    x |= x >> 16;
+    x |= x >> 32;
+
+    // 2. Multiplication par la séquence de De Bruijn 64 bits + extraction des 6 bits forts
+    return table[(uint64_t)(x * 0x03F79D71B4CB0A89ULL) >> 58];
+}
 
 static VARIABLE lift_operand(const OPERAND *op, uint8_t size, uint8_t ptr_size,
                              bool deref, bool is_jump_target,
@@ -4557,7 +4600,290 @@ int decode(int argc, char *arv[]) {
     return 0;
 }
 
+
+
+typedef union
+{
+    float c[4];
+    struct {float x,y,z,w;};
+}vec4;
+
+VEC_DEF(char,chiffres);
+
+typedef struct nombre
+{
+    bool negatif;
+    uint32_t unite;
+    chiffres chiffres;
+}nombre;
+
+int nombre_valeur(nombre* p_n,int32_t pos)
+{
+    if(!p_n)return 0;
+    if(!p_n->chiffres.capacity)return 0;
+    if(pos > (int32_t)p_n->unite)return 0;
+    uint32_t p = p_n->unite - pos;
+    if(p >= p_n->chiffres.count) return 0;
+    return p_n->chiffres.data[p] - 48;
+}
+
+int nombre_valeur_absolue(nombre* p_n,int32_t pos)
+{
+    if(!p_n)return 0;
+    if(!p_n->chiffres.capacity)return 0;
+    if(pos > (int32_t)p_n->unite)return 0;
+    uint32_t p = p_n->unite - pos;
+    if(p > p_n->unite) return 0;
+    return p_n->chiffres.data[p] - 48;
+}
+
+bool nombre_resize(nombre* p_n,int32_t entiere,int32_t decimale)
+{
+   uint32_t total = entiere + decimale + 1;
+   p_n->unite = entiere;
+   if(p_n->chiffres.capacity > total)return true;
+   vec_reserve(&p_n->chiffres,total);
+   if(p_n->chiffres.data)return true;
+   return false;
+}
+
+int32_t nombre_decimale(nombre* p_n)
+{
+    uint32_t entiere = p_n->unite + 1;
+    return p_n->chiffres.count - entiere;
+}
+
+int nombre_double(nombre* p_n)
+{
+    int32_t entiere = p_n->unite + 1;
+    int32_t v = 0;
+    for(int32_t i= -nombre_decimale(p_n); i < entiere; i++)
+    {
+        v += nombre_valeur(p_n,i) * 2;
+        if(v > 9)
+        {
+            p_n->chiffres.data[p_n->unite - i] = (v - 10) + 48;
+            v = 1;continue; 
+        }
+        p_n->chiffres.data[p_n->unite - i] = v + 48;
+        v = 0;
+    }
+    if(v)    
+    {
+        vec_front_add(&p_n->chiffres,1);
+        p_n->unite++;
+        p_n->chiffres.data[0] = '1';
+    }
+}
+
+bool nombre_egal(nombre* p_a, nombre* p_n)
+{
+    if(p_a->chiffres.capacity < p_n->chiffres.capacity)
+    {
+        vec_reserve(&p_a->chiffres,p_n->chiffres.capacity);
+    }
+    if(!p_a->chiffres.data)return false;
+    memcpy(p_a->chiffres.data,p_n->chiffres.data,p_n->chiffres.count);
+    p_a->chiffres.count = p_n->chiffres.count;
+    p_a->unite = p_n->unite;
+    p_a->negatif = p_n->negatif;
+    return true;
+}
+
+bool nombre_ajoute(nombre* p_a, nombre* p_n)
+{
+    nombre result = {0};
+    nombre* dest = p_a;
+    if(p_a->chiffres.capacity < p_n->chiffres.capacity)
+    {
+        nombre* swap = p_n;
+        p_n = p_a;
+        p_a = swap;
+    }
+    nombre_egal(&result,p_a);
+    int32_t entiere = p_a->unite + 1;
+    int32_t v = 0;
+    for(int32_t i= -nombre_decimale(p_a); i < entiere; i++)
+    {
+        v += nombre_valeur(p_a,i) + nombre_valeur(p_n,i);
+        if(v > 9)
+        {
+            result.chiffres.data[p_a->unite - i] = (v - 10) + 48;
+            v = 1;continue; 
+        }
+        result.chiffres.data[p_a->unite - i] = v + 48;
+        v = 0;
+    }
+    if(v)    
+    {
+        vec_front_add(&result.chiffres,1);
+        result.unite++;
+        result.chiffres.data[0] = '1';
+    }
+    nombre_egal(dest,&result);
+}
+
+bool nombre_plusgrand(nombre* p_a, nombre* p_n)
+{
+    if(p_a->unite > p_a->unite)return true;
+
+    for(int32_t i=0; i < p_a->chiffres.count; i++)
+    {
+        if(i < p_n->chiffres.count)
+            if(p_a->chiffres.data[i] > p_n->chiffres.data[i])return true;
+    }
+    return false;
+}
+
+bool nombre_enleve(nombre* p_a, nombre* p_n)
+{
+    nombre result = {0};
+    nombre* r = p_a;
+    if(!nombre_plusgrand(p_a,p_n))
+    {
+        nombre* swap = p_n;
+        p_n = p_a;
+        p_a = swap;
+        result.negatif = true;
+    }
+    int32_t entiere0 = p_a->unite;
+    if(p_n->unite > entiere0)entiere0 = p_n->unite;
+    int32_t decimale1 = nombre_decimale(p_a);
+    int32_t decimale2 = nombre_decimale(p_n);
+    if(decimale1 > decimale2)
+        {
+        nombre_resize(&result,entiere0,decimale1);
+        }
+    else{
+        nombre_resize(&result,entiere0,decimale2);
+        decimale1 = decimale2;
+        }
+    int32_t entiere = result.unite + 1;
+    int32_t v = 0;
+    for(int32_t i= -decimale1; i < entiere; i++)
+    {
+        v += nombre_valeur(p_a,i) - nombre_valeur(p_n,i);
+        if(v < 0)
+        {
+            result.chiffres.data[result.unite - i] = (v + 10) + 48;
+            v = -1;continue; 
+        }
+        result.chiffres.data[result.unite - i] = v + 48;
+        v = 0;
+    }
+    if(v)    
+    {
+        vec_front_add(&result.chiffres,1);
+        result.unite++;
+        result.chiffres.data[0] = '-';
+    }
+    nombre_egal(r,&result);
+}
+
+
+
+void nombre_printf(nombre* p_n)
+{
+    int32_t i= 0;
+    if(p_n->negatif)printf("-");
+    for(; i <= p_n->unite; i++)
+        printf("%c", p_n->chiffres.data[i]);
+    printf(".");
+    for(; i < p_n->chiffres.count; i++)
+        printf("%c", p_n->chiffres.data[i]);
+}
+
+int test_audio();
+
 int main(int argc, char *arv[]) {
+
+    test_audio();
+    /*    VEC_DEF(int,pipo2);
+
+    pipo2 lapile = { 0 };
+    int voyons;
+    vec4 vecteur = {0};
+    vecteur.y = 2.0f;
+
+    nombre a = {0};
+    vec_push(&a.chiffres,'0');
+    vec_push(&a.chiffres,'0');
+    vec_push(&a.chiffres,'1');
+    vec_push(&a.chiffres,'0');
+    vec_push(&a.chiffres,'0');
+    a.unite = 2;
+    int x = nombre_valeur(&a,0);
+    x = nombre_valeur_absolue(&a,1);
+    x = nombre_valeur_absolue(&a,2);
+    x = nombre_valeur_absolue(&a,3);
+    x = nombre_valeur_absolue(&a,-1);
+    x = nombre_valeur_absolue(&a,-3);
+    x = nombre_decimale(&a);
+    nombre_printf(&a);
+    nombre_double(&a);
+    printf("\r");
+    nombre_printf(&a);
+    nombre_double(&a);
+    printf("\r");
+    nombre_printf(&a);
+    nombre_double(&a);
+    printf("\r");
+    nombre_printf(&a);
+    
+    
+    for(int i;i<10;i++)
+    {
+        nombre_double(&a);
+        printf("\r");
+        nombre_printf(&a);
+    }
+
+    nombre b = {0};
+    nombre_egal(&b,&a);
+
+     for(int i;i<10;i++)
+    {
+        nombre_double(&b);
+        printf("\r");
+        nombre_printf(&b);
+    }
+    printf("\r\n A: ");
+    nombre_printf(&a);
+    printf("\r\n B: ");
+    nombre_printf(&b);
+    nombre_ajoute(&a,&b);
+    printf("\r\n R: ");
+    nombre_printf(&a);
+    nombre_enleve(&a,&b);
+    printf("\r\n R: ");
+    nombre_printf(&a);
+    nombre_enleve(&a,&a);
+    printf("\r\n R: ");
+    nombre_printf(&a);
+    printf("\r\n B: ");
+    nombre_printf(&b);
+    nombre_enleve(&a,&b);
+    printf("\r\n R: ");
+    nombre_printf(&a);
+
+    //vec_reserve(&lapile,1);
+
+    vec_push(&lapile,1);
+    vec_push(&lapile,2);
+    vec_push(&lapile,3);
+    vec_push(&lapile,12);
+    vec_push(&lapile,21);
+    vec_push(&lapile,30);
+    vec_front_add(&lapile,3);
+    while(lapile.count)
+    {
+        vec_pop(&lapile,voyons);
+    }
+        */
+    
+    
+    
+    
     if(argc < 2) {
         mg_test_vulkan();
         return 0;
