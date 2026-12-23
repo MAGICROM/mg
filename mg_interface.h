@@ -81,6 +81,8 @@ sn_Interface *mg_tick(void);
 sn_Interface *mg_get(void);
 void PostMsg(int port, int msg, void* ptr);
 OndeMsg *GetMsg(unsigned long *pcount_msg, OndeMsg *pmessage);
+void sn_interface_size(unsigned short Width,unsigned short Height);
+void sn_interface_winmouse(unsigned short X,unsigned short Y);
 
 #ifdef SN_INTERFACE_H_IMPL_WIN32_SINGLETON
 static sn_Interface sn_interface;
@@ -121,17 +123,7 @@ bool input_released(sn_Key* k,long time)
 	if(raw->data.mouse.usButtonFlags & maskreleased)input_released(&sn_interface.MouseBt[x],sn_interface.c_start); 	
     
 
-void sn_interface_Wmousemove(sn_Interface* ifc) {
-    if (ifc->destWidth == 0 || ifc->destHeight == 0) return;
 
-    // 1. Coordonnées normalisées NDC [-1.0, +1.0] (0,0 au centre de la fenêtre)
-    float ndcX = ((float)ifc->wX / (float)ifc->destWidth) * 2.0f - 1.0f;
-    float ndcY = ((float)ifc->wY / (float)ifc->destHeight) * 2.0f - 1.0f; // Mettre un "-" devant si +1 doit être en haut
-
-    // 2. Application de l'aspect ratio pour que X et Y soient isométriques (pas d'étirement)
-    ifc->wfX = ndcX * ifc->aspectratio;
-    ifc->wfY = ndcY;
-}
 
 void PostMsg(int port, int msg, void* ptr)
 {
@@ -149,8 +141,23 @@ OndeMsg * GetMsg(unsigned long *pcount_msg, OndeMsg *pmessage)
 	return pmessage;
 }
 
-void sn_interface_size(sn_Interface* ifc,unsigned short Width,unsigned short Height){
+void sn_interface_winmouse(unsigned short X,unsigned short Y){
+    if (sn_interface.destWidth == 0 || sn_interface.destHeight == 0) return;
+	sn_interface.wX = X;
+	sn_interface.wY = Y;
 
+    // 1. Coordonnées normalisées NDC [-1.0, +1.0] (0,0 au centre de la fenêtre)
+    float ndcX = ((float)sn_interface.wX / (float)sn_interface.destWidth) * 2.0f - 1.0f;
+    float ndcY = ((float)sn_interface.wY / (float)sn_interface.destHeight) * 2.0f - 1.0f; // Mettre un "-" devant si +1 doit être en haut
+
+    // 2. Application de l'aspect ratio pour que X et Y soient isométriques (pas d'étirement)
+    sn_interface.wfX = ndcX * sn_interface.aspectratio;
+    sn_interface.wfY = ndcY;
+}
+
+void sn_interface_size(unsigned short Width,unsigned short Height){
+
+	sn_Interface* ifc = mg_get();
     ifc->destWidth = Width;
 	ifc->destHeight = Height;
 	ifc->aspectratio = (float)ifc->destWidth/(float)ifc->destHeight;

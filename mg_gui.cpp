@@ -200,7 +200,8 @@ void mg_gui_draw_ui(void) {
 
         ImGui::Separator();
         ImGui::Text("Souris HID Delta : (%ld, %ld)", ifc->mdX, ifc->mdY);
-        ImGui::Text("Souris Rad       : (%.5f, %.5f)", ifc->delta_smoothX, ifc->delta_smoothY);
+        ImGui::Text("Souris Rad       : (%.5f, %.5f)", ifc->wfX, ifc->wfY);
+        ImGui::Text("Window Size      : (%ld, %ld)", ifc->destWidth, ifc->destHeight);
         ImGui::Text("Molette          : %d (Zoom: %.2f)", ifc->wheelDelta, ifc->base);
         ImGui::Text("Boutons Souris   : G:%d  D:%d  M:%d",
             ifc->MouseBt[0].pressed, ifc->MouseBt[1].pressed, ifc->MouseBt[2].pressed);

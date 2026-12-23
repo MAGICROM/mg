@@ -81,6 +81,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
         if (wParam != SIZE_MINIMIZED) {
             window->width = LOWORD(lParam);
             window->height = HIWORD(lParam);
+            sn_interface_size(LOWORD(lParam),HIWORD(lParam));
         }
         break;
 
@@ -102,6 +103,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
     case WM_MOUSEMOVE:
         window->x_win_mouse = (int32_t)LOWORD(lParam) - (int32_t)(window->width / 2);
         window->y_win_mouse = (int32_t)HIWORD(lParam) - (int32_t)(window->height / 2);
+        sn_interface_winmouse(LOWORD(lParam),HIWORD(lParam));
         break;
     }
 
@@ -131,6 +133,7 @@ uint8_t mg_create_window(const char* title, uint32_t width, uint32_t height) {
     // Calcul de la taille exacte avec les bordures Windows
     RECT rect = { 0, 0, (LONG)width, (LONG)height };
     AdjustWindowRect(&rect, WS_OVERLAPPEDWINDOW, FALSE);
+    sn_interface_size(width,height);
 
     uint8_t id = (uint8_t)winds.count;
     vec_push(&winds, ((WINDOW){
