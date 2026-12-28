@@ -2,6 +2,7 @@
 #define MG_PIPELINE_H
 
 #include "mg_layout.h"
+#include <shaderc/shaderc.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -37,6 +38,7 @@ void                mg_pipe_cull(VkCullModeFlags flags);
 void                mg_pipe_face(VkFrontFace face,VkBool32 shadowbias);
 VkPipelineLayout    mg_layout();
 VkPipelineLayout    mg_pipe_layout(uint32_t pushConstantBytes,VkShaderStageFlags pushStages);
+VkPipeline          mg_pipe_create_spv(const char *vertsrc,const char *fragsrc);
 VkPipeline          mg_pipe_create_src(const char *vertsrc,const char *fragsrc);
 VkPipeline          mg_pipe_create(VkShaderModule vert,VkShaderModule frag);
 VkDescriptorSet     mg_pipe_set_ubo(uint32_t set,uint32_t binding,VkDescriptorPool descriptorPool,VkBuffer buffer,VkDeviceSize size);
@@ -50,31 +52,6 @@ void mg_pipe_destroy_layout(uint32_t set);
 void mg_pipe_destroy(uint32_t set);
 void mg_pipe_free_io(VkDescriptorPool descriptorPool,uint32_t set);
 
-
-
-/*
-mg_pipeline* pPipe =  mg_pipe_new(sc->swapchainFormat,VK_FORMAT_D32_SFLOAT);
-mg_pipe_decl_vertex(vAttrs,3);
-
-mg_pipe_decl_io_clr(void);
-
-mg_pipe_decl_io(0, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT);
-mg_pipe_decl_io(1, 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_SHADER_STAGE_FRAGMENT_BIT);
-mg_pipe_decl_io(1, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_SHADER_STAGE_FRAGMENT_BIT);
-mg_pipe_decl_io(1, 2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_SHADER_STAGE_FRAGMENT_BIT);
-mg_pipe_decl_io(2, 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_SHADER_STAGE_FRAGMENT_BIT);
-mg_pipe_decl_io(2, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_SHADER_STAGE_FRAGMENT_BIT);
-
-mg_pipe_layout(pPipe,sizeof(mg_object_push_constants),VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT);
-
-VkShaderModule vertMod = mg_shader_load_and_compile("shaders/sponza.vert",shaderc_vertex_shader);
-VkShaderModule fragMod = mg_shader_load_and_compile("shaders/sponza.frag",shaderc_fragment_shader);
-v->pipelines[PIPELINE_FINAL] = mg_pipe_create(pPipe,vertMod,fragMod);
-mg_pipe_alpha();
-v->pipelines[PIPELINE_ALPHA] = mg_pipe_create(pPipe,vertMod,fragMod);
-vkDestroyShaderModule(v->device, vertMod, NULL);
-vkDestroyShaderModule(v->device, fragMod, NULL);
-*/
 typedef struct {
     // 0. Profil de base optionnel (0 = MG_PIPE_PRESET_CUSTOM)
     mg_pipeline_preset preset;
@@ -118,6 +95,25 @@ VkPipeline mg_compute_pipeline_create(
     VkShaderModule compShader,
     VkPipelineCache cache
 );
+
+// SHADERS
+
+VkShaderModule mg_shader_load(const char *path,shaderc_shader_kind kind);
+VkShaderModule mg_compile_glsl_module(
+    VkDevice device,
+    const char* sourceCode,
+    shaderc_shader_kind kind, // shaderc_fragment_shader ou shaderc_vertex_shader
+    char* errorOut,
+    size_t errorOutSize);
+VkShaderModule compile_glsl_live(VkDevice device, const char* source, shaderc_shader_kind kind, const char* name);
+VkShaderModule load_shader_module(VkDevice device, const char* path);
+VkShaderModule mg_compile_glsl_module(
+    VkDevice device,
+    const char* sourceCode,
+    shaderc_shader_kind kind, // shaderc_fragment_shader ou shaderc_vertex_shader
+    char* errorOut,
+    size_t errorOutSize);
+bool mg_load_shader_source(const char* filepath, char* outBuffer, size_t bufferSize);
 
 #ifdef __cplusplus
 }

@@ -132,32 +132,55 @@ target_include_directories(${PROJECT_NAME} PRIVATE
 
 #==============================================================================
 # SHADERS SPIR-V (GLSL -> .spv)
-#
-find_program(GLSL_VALIDATOR NAMES glslangValidator glslc HINTS "Z:/VulkanSDK/1.4.363.1/Bin")
+#==============================================================================
 
-set(SHADER_SOURCES
-    ${PROJECT_SOURCE_DIR}/shaders/quad.vert
-    ${PROJECT_SOURCE_DIR}/shaders/quad.frag
+# 1. Recherche explicite de glslangValidator (via variable d'env VULKAN_SDK en priorité)
+find_program(GLSLANG_VALIDATOR 
+    NAMES glslangValidator 
+    HINTS "$ENV{VULKAN_SDK}/Bin" "Z:/VulkanSDK/1.4.363.1/Bin"
+    REQUIRED
 )
+
+# Récupère automatiquement tous les shaders du dossier (et sous-dossiers si besoin)
+file(GLOB SHADER_SOURCES CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/*.vert"
+    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/*.frag"
+    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/*.comp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/*.geom"
+    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/*.tesc"
+    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/*.tese"
+)
+
 set(SPIRV_OUTPUTS "")
 
-foreach(SHADER_FILE ${SHADER_SOURCES})
-    get_filename_component(FILE_NAME ${SHADER_FILE} NAME)
-    # Génère quad.vert.spv et quad.frag.spv directement à côté de SEPA.exe
-    set(SPV_FILE "${PROJECT_SOURCE_DIR}/${FILE_NAME}.spv")
+foreach(SHADER_FILE IN LISTS SHADER_SOURCES)
+    get_filename_component(FILE_NAME "${SHADER_FILE}" NAME)
+    
+    # Génère dans le dossier de build (et non dans les sources)
+    set(SPV_FILE "${CMAKE_CURRENT_BINARY_DIR}/shaders/${FILE_NAME}.spv")
 
     add_custom_command(
-        OUTPUT ${SPV_FILE}
-        COMMAND ${GLSL_VALIDATOR} -V ${SHADER_FILE} -o ${SPV_FILE}
-        DEPENDS ${SHADER_FILE}
+        OUTPUT "${SPV_FILE}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/shaders"
+        COMMAND "${GLSLANG_VALIDATOR}" -V "${SHADER_FILE}" -o "${SPV_FILE}"
+        DEPENDS "${SHADER_FILE}"
         COMMENT "Compilation du shader ${FILE_NAME} en SPIR-V..."
+        VERBATIM
     )
-    list(APPEND SPIRV_OUTPUTS ${SPV_FILE})
+    list(APPEND SPIRV_OUTPUTS "${SPV_FILE}")
 endforeach()
 
-# Cible automatique intégrée au build global (ALL) et liée à SEPA
-add_custom_target(build_shaders ALL DEPENDS ${SPIRV_OUTPUTS})
+# Cible liée à l'exécutable principal
+add_custom_target(build_shaders DEPENDS ${SPIRV_OUTPUTS})
 add_dependencies(${PROJECT_NAME} build_shaders)
+
+# Copie automatique des .spv à côté de SEPA.exe après compilation (compatible Multi-Config MSVC)
+add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+        "${CMAKE_CURRENT_BINARY_DIR}/shaders"
+        "$<TARGET_FILE_DIR:${PROJECT_NAME}>/shaders"
+    COMMENT "Copie dans le dossier shaders/"
+)
 
 #==============================================================================
 # VASM (Flat Assembler) et VASM (Vulkan Assembler) pour assembler les fichiers de test .asm et .s

@@ -590,111 +590,12 @@ void mg_destroy_depth_buffer(mg_vulkan* v, mg_swapchain* sc) {
 // SHADERS
 // ============================================================================
 //-----------------------------------------------------------------------------
-// Helper pour charger un fichier .spv
-static VkShaderModule load_shader_module(VkDevice device, const char* path) {
-    FILE* f = fopen(path, "rb");
-    if (!f) { fprintf(stderr, "Shader introuvable : %s\n", path); exit(1); }
-    fseek(f, 0, SEEK_END);
-    size_t size = ftell(f);
-    rewind(f);
-    uint32_t* code = (uint32_t*)malloc(size);
-    fread(code, 1, size, f);
-    fclose(f);
-
-    VkShaderModuleCreateInfo info = {
-        .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-        .codeSize = size,
-        .pCode = code
-    };
-    VkShaderModule mod;
-    vkCreateShaderModule(device, &info, NULL, &mod);
-    free(code);
-    return mod;
-}
-//-----------------------------------------------------------------------------
-bool mg_load_shader_source(const char* filepath, char* outBuffer, size_t bufferSize) {
-    if (!filepath || !outBuffer || bufferSize == 0) {
+bool mg_cant_compile(mg_vulkan* v){
+     for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
+            if(v->frames[i].pipeline_state != PIPELINE_USED)return true;
+        }
         return false;
-    }
-
-    FILE* file = fopen(filepath, "rb"); // "rb" évite les décalages de taille avec les \r\n sous Windows
-    if (!file) {
-        outBuffer[0] = '\0';
-        return false;
-    }
-
-    // Mesurer la taille du fichier
-    fseek(file, 0, SEEK_END);
-    long fileSize = ftell(file);
-    rewind(file);
-
-    if (fileSize < 0) {
-        fclose(file);
-        outBuffer[0] = '\0';
-        return false;
-    }
-
-    // Tronquer proprement si le fichier dépasse la capacité de liveFragSource
-    size_t toRead = (size_t)fileSize;
-    if (toRead >= bufferSize) {
-        toRead = bufferSize - 1;
-    }
-
-    size_t bytesRead = fread(outBuffer, 1, toRead, file);
-    outBuffer[bytesRead] = '\0'; // Indispensable pour ImGui::InputTextMultiline
-
-    fclose(file);
-    return true;
 }
-//-----------------------------------------------------------------------------
-#include <shaderc/shaderc.h>
-
-static VkShaderModule compile_glsl_live(VkDevice device, const char* source, shaderc_shader_kind kind, const char* name) {
-    shaderc_compiler_t compiler = shaderc_compiler_initialize();
-    shaderc_compile_options_t options = shaderc_compile_options_initialize();
-    
-    // Optionnel : optimiser les performances du shader
-    shaderc_compile_options_set_optimization_level(options, shaderc_optimization_level_performance);
-
-    // Compilation directe de la chaîne GLSL vers SPIR-V en mémoire
-    shaderc_compilation_result_t result = shaderc_compile_into_spv(
-        compiler,
-        source,
-        strlen(source),
-        kind, // shaderc_vertex_shader ou shaderc_fragment_shader
-        name,
-        "main",
-        options
-    );
-
-    if (shaderc_result_get_compilation_status(result) != shaderc_compilation_status_success) {
-        fprintf(stderr, "Erreur shader (%s) :\n%s\n", name, shaderc_result_get_error_message(result));
-        shaderc_result_release(result);
-        shaderc_compile_options_release(options);
-        shaderc_compiler_release(compiler);
-        return VK_NULL_HANDLE;
-    }
-
-    // Création immédiate du VkShaderModule à partir du buffer mémoire
-    VkShaderModuleCreateInfo info = {
-        .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-        .codeSize = shaderc_result_get_length(result),
-        .pCode = (const uint32_t*)shaderc_result_get_bytes(result)
-    };
-
-    VkShaderModule mod = VK_NULL_HANDLE;
-    vkCreateShaderModule(device, &info, NULL, &mod);
-
-    // Nettoyage mémoire du compilateur
-    shaderc_result_release(result);
-    shaderc_compile_options_release(options);
-    shaderc_compiler_release(compiler);
-
-    return mod;
-}
-
-//VkShaderModule vertMod = compile_glsl_live(v->device, vert_src, shaderc_vertex_shader, "quad.vert");
-//VkShaderModule fragMod = compile_glsl_live(v->device, frag_src, shaderc_fragment_shader, "quad.frag");
 
 // ============================================================================
 // DEMO
@@ -796,8 +697,8 @@ void mg_tv_init(mg_vulkan* v, VkFormat swapchainFormat) {
                     sizeof(QuadPushConstants), VK_SHADER_STAGE_VERTEX_BIT, &v->tvLayout);
 
     // 5. Compilation des shaders et création du Pipeline TV
-    VkShaderModule vertMod = load_shader_module(v->device, "quad.vert.spv");
-    VkShaderModule fragMod = load_shader_module(v->device, "quad.frag.spv");
+    VkShaderModule vertMod = load_shader_module(v->device, "shaders/quad.vert.spv");
+    VkShaderModule fragMod = load_shader_module(v->device, "shaders/quad.frag.spv");
 
     mg_pipeline_desc pipeDesc = {
         .layout = &v->tvLayout,
@@ -867,78 +768,10 @@ void mg_tv_close(mg_vulkan* v)
     v->tvImage     = VK_NULL_HANDLE;
 }
 
-VkShaderModule mg_compile_glsl_module(
-    VkDevice device,
-    const char* sourceCode,
-    shaderc_shader_kind kind, // shaderc_fragment_shader ou shaderc_vertex_shader
-    char* errorOut,
-    size_t errorOutSize)
-{
-    shaderc_compiler_t compiler = shaderc_compiler_initialize();
-    shaderc_compile_options_t options = shaderc_compile_options_initialize();
-    shaderc_compile_options_set_optimization_level(options, shaderc_optimization_level_performance);
 
-    shaderc_compilation_result_t result = shaderc_compile_into_spv(
-        compiler, sourceCode, strlen(sourceCode), kind, "live_shader.frag", "main", options
-    );
 
-    VkShaderModule module = VK_NULL_HANDLE;
-    if (shaderc_result_get_compilation_status(result) != shaderc_compilation_status_success) {
-        if (errorOut && errorOutSize > 0) {
-            snprintf(errorOut, errorOutSize, "%s", shaderc_result_get_error_message(result));
-        }
-    } else {
-        if (errorOut && errorOutSize > 0) errorOut[0] = '\0';
 
-        VkShaderModuleCreateInfo createInfo = {
-            .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-            .codeSize = shaderc_result_get_length(result),
-            .pCode = (const uint32_t*)shaderc_result_get_bytes(result)
-        };
-        vkCreateShaderModule(device, &createInfo, NULL, &module);
-    }
 
-    shaderc_result_release(result);
-    shaderc_compile_options_release(options);
-    shaderc_compiler_release(compiler);
-    return module;
-}
-
-bool mg_cant_compile(mg_vulkan* v){
-     for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
-            if(v->frames[i].pipeline_state != PIPELINE_USED)return true;
-        }
-        return false;
-}
-
-VkShaderModule mg_shader_load(const char *path,shaderc_shader_kind kind) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return NULL;
-
-    fseek(f, 0, SEEK_END);
-    long size = ftell(f);
-    fseek(f, 0, SEEK_SET);
-
-    if (size < 0) {
-        fclose(f);
-        return NULL;
-    }
-
-    char *buf = malloc((size_t)size + 1);
-    if (!buf) {
-        fclose(f);
-        return NULL;
-    }
-
-    size_t read = fread(buf, 1, (size_t)size, f);
-    buf[read] = '\0';
-    fclose(f);
-
-    
-    VkShaderModule shad = mg_compile_glsl_module(Vvulkan_Static.device,buf,kind,Vvulkan_Static.err,sizeof(Vvulkan_Static.err));
-    free(buf);
-    return shad;
-}
 
 
 /*bool mg_init_3d_demo(mg_vulkan* v, mg_swapchain* sc) {
@@ -1091,8 +924,6 @@ VkShaderModule mg_shader_load(const char *path,shaderc_shader_kind kind) {
 
 void mg_trigger_shader_compile(mg_vulkan* v,uint32_t pslot) {
     
-    if(mg_cant_compile(v))return;
-
     if(v->dead_pipeline)
     {
         vkDestroyPipeline(v->device, v->dead_pipeline, NULL);
@@ -1234,8 +1065,11 @@ bool mg_init_3d_demo(mg_vulkan* v, mg_swapchain* sc) {
     
     mg_pipe_layout(sizeof(mg_object_push_constants),VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT);
     
-    VkShaderModule vertMod = mg_shader_load("shaders/sponza.vert",shaderc_vertex_shader);
-    VkShaderModule fragMod = mg_shader_load("shaders/sponza.frag",shaderc_fragment_shader);
+    //VkShaderModule vertMod = mg_shader_load("shaders/sponza.vert",shaderc_vertex_shader);
+    //VkShaderModule fragMod = mg_shader_load("shaders/sponza.frag",shaderc_fragment_shader);
+
+    VkShaderModule vertMod = load_shader_module(v->device, "shaders/sponza.vert.spv");
+    VkShaderModule fragMod = load_shader_module(v->device, "shaders/sponza.frag.spv");
     
     v->pipelines[PIPELINE_FINAL] = mg_pipe_create(vertMod,fragMod);
     mg_pipe_blend(VK_TRUE);
@@ -1245,23 +1079,19 @@ bool mg_init_3d_demo(mg_vulkan* v, mg_swapchain* sc) {
     vkDestroyShaderModule(v->device, fragMod, NULL);
 
     v->globalSet = mg_pipe_set_ubo(0,0,v->descriptorPool,v->frameRing.buffer,sizeof(mg_global_frame_ubo));
-    
-    /*v->sets[0].handle = mg_descriptor_layout(0);
-    v->sets[1].handle = mg_descriptor_layout(1);
-    v->sets[2].handle = mg_descriptor_layout(2);*/
    
     mg_pipe_decl_vertex(NULL,NULL,0);
     mg_pipe_cull(VK_CULL_MODE_NONE);
-    v->pipelines[PIPELINE_GRID] = mg_pipe_create_src("shaders/grid.vert","shaders/grid.frag");
+    v->pipelines[PIPELINE_GRID] = mg_pipe_create_spv("shaders/grid.vert.spv","shaders/grid.frag.spv");
     
     mg_pipe_new(VK_FORMAT_UNDEFINED,VK_FORMAT_D32_SFLOAT);
     mg_pipe_decl_vertex(&vBind,vAttrs,3);
     mg_pipe_cull(VK_CULL_MODE_FRONT_BIT);
     mg_pipe_face(VK_FRONT_FACE_CLOCKWISE, VK_TRUE);
     
-    v->pipelines[PIPELINE_SHADOWMAP] = mg_pipe_create_src("shaders/shadow.vert",NULL);
+    v->pipelines[PIPELINE_SHADOWMAP] = mg_pipe_create_spv("shaders/shadow.vert.spv",NULL);
     mg_pipe_cull(VK_CULL_MODE_NONE);
-    v->pipelines[PIPELINE_SHADOWMAP_ALPHA] = mg_pipe_create_src("shaders/shadow_alpha.vert","shaders/shadow_alpha.frag");
+    v->pipelines[PIPELINE_SHADOWMAP_ALPHA] = mg_pipe_create_spv("shaders/shadow_alpha.vert.spv","shaders/shadow_alpha.frag.spv");
 
 #endif
     // =========================================================================
@@ -1428,9 +1258,11 @@ bool mg_init_3d_demo(mg_vulkan* v, mg_swapchain* sc) {
     vkCreatePipelineLayout(v->device, &pipeLayoutInfo, NULL, &v->voxelRadiance.voxelComputePipeLayout);
 
     
-    VkShaderModule CompMipMapMod = mg_shader_load("shaders/voxel_mipmap.comp",shaderc_compute_shader);
-    VkShaderModule CompVertMod = mg_shader_load("shaders/voxel_bounce.comp",shaderc_compute_shader);
-    
+    //VkShaderModule CompMipMapMod = mg_shader_load("shaders/voxel_mipmap.comp",shaderc_compute_shader);
+    //VkShaderModule CompVertMod = mg_shader_load("shaders/voxel_bounce.comp",shaderc_compute_shader);
+
+    VkShaderModule CompMipMapMod = load_shader_module(v->device, "shaders/voxel_mipmap.comp.spv");
+    VkShaderModule CompVertMod = load_shader_module(v->device, "shaders/voxel_bounce.comp.spv");
    
     if (CompMipMapMod == VK_NULL_HANDLE) printf("[PIPELINE_COMPUTE_VOXEL] %s\n", err);
 
@@ -1624,7 +1456,7 @@ bool mg_init_3d_demo(mg_vulkan* v, mg_swapchain* sc) {
     mg_pipe_cull(VK_CULL_MODE_NONE);
     mg_pipe_face(VK_FRONT_FACE_CLOCKWISE, VK_FALSE);
     
-    v->pipelines[PIPELINE_VOXELIZE] = mg_pipe_create_src("shaders/voxelize.vert","shaders/voxelize.frag");
+    v->pipelines[PIPELINE_VOXELIZE] = mg_pipe_create_spv("shaders/voxelize.vert.spv","shaders/voxelize.frag.spv");
     
 
    

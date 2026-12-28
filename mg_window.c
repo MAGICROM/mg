@@ -270,7 +270,28 @@ unsigned __stdcall emulator_cpu_thread(void* arg) {
 // ============================================================================
 
 void mg_test_vulkan(void) {
-   // 1. Créer la fenêtre Windows sur le thread principal
+    
+    HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (hOut == INVALID_HANDLE_VALUE) return;
+
+    DWORD dwMode = 0;
+    if (!GetConsoleMode(hOut, &dwMode)) return;
+
+    dwMode |= ENABLE_VIRTUAL_TERMINAL_PROCESSING;
+    SetConsoleMode(hOut, dwMode);
+    
+    int row, col, n;
+    
+    for (row = 0; row < 11; row++) {
+        for (col = 0; col < 10; col++) {
+            n = 10 * row + col;
+            if (n > 109) break;
+            printf("\x1b[%dm %3d\x1b[m", n, n);
+        }
+        printf("\n");
+    }   
+   
+    // 1. Créer la fenêtre Windows sur le thread principal
     uint8_t win_id = mg_create_window("SEPA - TV & Desassembleur", 1280, 720);
     HWND hwnd = mg_hwnd(win_id);
 
@@ -291,4 +312,6 @@ void mg_test_vulkan(void) {
     CloseHandle(hEmuThread);
     CloseHandle(hTvThread);
 }
+
+
 

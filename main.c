@@ -4430,7 +4430,7 @@ extern bool volatile g_system_running;
 void mg_test_vulkan(void);
 void mg_ex_main(void)
 {
-
+#ifdef BANG
     FILE *f = fopen("system.bin", "rb");
     if (!f){ printf("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!MAUVAIS NOM!!!!!!!!!!!!!!!!!!!!!!!!"); return;
                     }
@@ -4561,10 +4561,10 @@ void mg_ex_main(void)
     }
     g_tv_vram.dirty = true;
     frame++;
-    mp_sleep_ms(16);
+    mp_sleep_ms(160);
     }
     printf("MIRE END");
-
+    #endif
 }
 
 
@@ -4608,265 +4608,24 @@ typedef union
     struct {float x,y,z,w;};
 }vec4;
 
-VEC_DEF(char,chiffres);
 
-typedef struct nombre
-{
-    bool negatif;
-    uint32_t unite;
-    chiffres chiffres;
-}nombre;
-
-int nombre_valeur(nombre* p_n,int32_t pos)
-{
-    if(!p_n)return 0;
-    if(!p_n->chiffres.capacity)return 0;
-    if(pos > (int32_t)p_n->unite)return 0;
-    uint32_t p = p_n->unite - pos;
-    if(p >= p_n->chiffres.count) return 0;
-    return p_n->chiffres.data[p] - 48;
-}
-
-int nombre_valeur_absolue(nombre* p_n,int32_t pos)
-{
-    if(!p_n)return 0;
-    if(!p_n->chiffres.capacity)return 0;
-    if(pos > (int32_t)p_n->unite)return 0;
-    uint32_t p = p_n->unite - pos;
-    if(p > p_n->unite) return 0;
-    return p_n->chiffres.data[p] - 48;
-}
-
-bool nombre_resize(nombre* p_n,int32_t entiere,int32_t decimale)
-{
-   uint32_t total = entiere + decimale + 1;
-   p_n->unite = entiere;
-   if(p_n->chiffres.capacity > total)return true;
-   vec_reserve(&p_n->chiffres,total);
-   if(p_n->chiffres.data)return true;
-   return false;
-}
-
-int32_t nombre_decimale(nombre* p_n)
-{
-    uint32_t entiere = p_n->unite + 1;
-    return p_n->chiffres.count - entiere;
-}
-
-int nombre_double(nombre* p_n)
-{
-    int32_t entiere = p_n->unite + 1;
-    int32_t v = 0;
-    for(int32_t i= -nombre_decimale(p_n); i < entiere; i++)
-    {
-        v += nombre_valeur(p_n,i) * 2;
-        if(v > 9)
-        {
-            p_n->chiffres.data[p_n->unite - i] = (v - 10) + 48;
-            v = 1;continue; 
-        }
-        p_n->chiffres.data[p_n->unite - i] = v + 48;
-        v = 0;
-    }
-    if(v)    
-    {
-        vec_front_add(&p_n->chiffres,1);
-        p_n->unite++;
-        p_n->chiffres.data[0] = '1';
-    }
-}
-
-bool nombre_egal(nombre* p_a, nombre* p_n)
-{
-    if(p_a->chiffres.capacity < p_n->chiffres.capacity)
-    {
-        vec_reserve(&p_a->chiffres,p_n->chiffres.capacity);
-    }
-    if(!p_a->chiffres.data)return false;
-    memcpy(p_a->chiffres.data,p_n->chiffres.data,p_n->chiffres.count);
-    p_a->chiffres.count = p_n->chiffres.count;
-    p_a->unite = p_n->unite;
-    p_a->negatif = p_n->negatif;
-    return true;
-}
-
-bool nombre_ajoute(nombre* p_a, nombre* p_n)
-{
-    nombre result = {0};
-    nombre* dest = p_a;
-    if(p_a->chiffres.capacity < p_n->chiffres.capacity)
-    {
-        nombre* swap = p_n;
-        p_n = p_a;
-        p_a = swap;
-    }
-    nombre_egal(&result,p_a);
-    int32_t entiere = p_a->unite + 1;
-    int32_t v = 0;
-    for(int32_t i= -nombre_decimale(p_a); i < entiere; i++)
-    {
-        v += nombre_valeur(p_a,i) + nombre_valeur(p_n,i);
-        if(v > 9)
-        {
-            result.chiffres.data[p_a->unite - i] = (v - 10) + 48;
-            v = 1;continue; 
-        }
-        result.chiffres.data[p_a->unite - i] = v + 48;
-        v = 0;
-    }
-    if(v)    
-    {
-        vec_front_add(&result.chiffres,1);
-        result.unite++;
-        result.chiffres.data[0] = '1';
-    }
-    nombre_egal(dest,&result);
-}
-
-bool nombre_plusgrand(nombre* p_a, nombre* p_n)
-{
-    if(p_a->unite > p_a->unite)return true;
-
-    for(int32_t i=0; i < p_a->chiffres.count; i++)
-    {
-        if(i < p_n->chiffres.count)
-            if(p_a->chiffres.data[i] > p_n->chiffres.data[i])return true;
-    }
-    return false;
-}
-
-bool nombre_enleve(nombre* p_a, nombre* p_n)
-{
-    nombre result = {0};
-    nombre* r = p_a;
-    if(!nombre_plusgrand(p_a,p_n))
-    {
-        nombre* swap = p_n;
-        p_n = p_a;
-        p_a = swap;
-        result.negatif = true;
-    }
-    int32_t entiere0 = p_a->unite;
-    if(p_n->unite > entiere0)entiere0 = p_n->unite;
-    int32_t decimale1 = nombre_decimale(p_a);
-    int32_t decimale2 = nombre_decimale(p_n);
-    if(decimale1 > decimale2)
-        {
-        nombre_resize(&result,entiere0,decimale1);
-        }
-    else{
-        nombre_resize(&result,entiere0,decimale2);
-        decimale1 = decimale2;
-        }
-    int32_t entiere = result.unite + 1;
-    int32_t v = 0;
-    for(int32_t i= -decimale1; i < entiere; i++)
-    {
-        v += nombre_valeur(p_a,i) - nombre_valeur(p_n,i);
-        if(v < 0)
-        {
-            result.chiffres.data[result.unite - i] = (v + 10) + 48;
-            v = -1;continue; 
-        }
-        result.chiffres.data[result.unite - i] = v + 48;
-        v = 0;
-    }
-    if(v)    
-    {
-        vec_front_add(&result.chiffres,1);
-        result.unite++;
-        result.chiffres.data[0] = '-';
-    }
-    nombre_egal(r,&result);
-}
-
-
-
-void nombre_printf(nombre* p_n)
-{
-    int32_t i= 0;
-    if(p_n->negatif)printf("-");
-    for(; i <= p_n->unite; i++)
-        printf("%c", p_n->chiffres.data[i]);
-    printf(".");
-    for(; i < p_n->chiffres.count; i++)
-        printf("%c", p_n->chiffres.data[i]);
-}
+#define INFINICALC_IMPLEMENTATION
+#include "mg_utils.h"
 
 int test_audio();
+#define DIXPUISSANCEDEUXMILLIARD_CALC
 
 int main(int argc, char *arv[]) {
 
     test_audio();
-    /*    VEC_DEF(int,pipo2);
+
+#ifdef DIXPUISSANCEDEUXMILLIARD_CALC   
+    VEC_DEF(int,pipo2);
 
     pipo2 lapile = { 0 };
     int voyons;
     vec4 vecteur = {0};
     vecteur.y = 2.0f;
-
-    nombre a = {0};
-    vec_push(&a.chiffres,'0');
-    vec_push(&a.chiffres,'0');
-    vec_push(&a.chiffres,'1');
-    vec_push(&a.chiffres,'0');
-    vec_push(&a.chiffres,'0');
-    a.unite = 2;
-    int x = nombre_valeur(&a,0);
-    x = nombre_valeur_absolue(&a,1);
-    x = nombre_valeur_absolue(&a,2);
-    x = nombre_valeur_absolue(&a,3);
-    x = nombre_valeur_absolue(&a,-1);
-    x = nombre_valeur_absolue(&a,-3);
-    x = nombre_decimale(&a);
-    nombre_printf(&a);
-    nombre_double(&a);
-    printf("\r");
-    nombre_printf(&a);
-    nombre_double(&a);
-    printf("\r");
-    nombre_printf(&a);
-    nombre_double(&a);
-    printf("\r");
-    nombre_printf(&a);
-    
-    
-    for(int i;i<10;i++)
-    {
-        nombre_double(&a);
-        printf("\r");
-        nombre_printf(&a);
-    }
-
-    nombre b = {0};
-    nombre_egal(&b,&a);
-
-     for(int i;i<10;i++)
-    {
-        nombre_double(&b);
-        printf("\r");
-        nombre_printf(&b);
-    }
-    printf("\r\n A: ");
-    nombre_printf(&a);
-    printf("\r\n B: ");
-    nombre_printf(&b);
-    nombre_ajoute(&a,&b);
-    printf("\r\n R: ");
-    nombre_printf(&a);
-    nombre_enleve(&a,&b);
-    printf("\r\n R: ");
-    nombre_printf(&a);
-    nombre_enleve(&a,&a);
-    printf("\r\n R: ");
-    nombre_printf(&a);
-    printf("\r\n B: ");
-    nombre_printf(&b);
-    nombre_enleve(&a,&b);
-    printf("\r\n R: ");
-    nombre_printf(&a);
-
-    //vec_reserve(&lapile,1);
 
     vec_push(&lapile,1);
     vec_push(&lapile,2);
@@ -4877,9 +4636,36 @@ int main(int argc, char *arv[]) {
     vec_front_add(&lapile,3);
     while(lapile.count)
     {
-        vec_pop(&lapile,voyons);
+       vec_pop(&lapile,voyons);
     }
-        */
+
+    
+
+    
+    nombre a = {0};
+    nombre b = {0};
+    nombre r = {0};
+    
+    nombre_from_cstr(&a,"0.001");
+    nombre_from_cstr(&b,"7.001");
+    nombre_division(&a,&b,&r,10000);
+    nombre_printf(&a);
+
+
+
+    vec_free(&a.chiffres);
+    vec_free(&b.chiffres);
+    vec_free(&r.chiffres);
+
+    //nombre_addition(&a,&b,1);
+    //nombre_multiplication(&a,&b);
+    
+   
+ 
+
+
+
+#endif //DIXPUISSANCEDEUXMILLIARD_CALC   
     
     
     

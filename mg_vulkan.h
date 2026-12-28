@@ -109,7 +109,7 @@ typedef struct mg_vulkan_instance{
     VkSampler           tvSampler;
     
     //HOT ShadeR
-    char    err[1024];
+    
     char    liveFragSource[32768];// (le texte édité dans ImGui)
     char    liveShaderError[2048];// (le log d'erreur shaderc affiché sous l'éditeur)
     bool    pendingShaderReload;

@@ -1,4 +1,7 @@
 #include "mg_pipeline.h"
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
 
 enum maxous
 {
@@ -470,9 +473,6 @@ VkDescriptorSetLayoutBinding * pedit = NULL;
     return setLayouts[rawsetCount++];
 }
 
-
-
-
 VkPipelineLayout mg_pipe_layout(uint32_t pushConstantBytes,
                                 VkShaderStageFlags pushStages){
    
@@ -580,6 +580,34 @@ VkPipeline mg_pipe_create(VkShaderModule vert,VkShaderModule frag) {
     return pipelines[next_pipe++];
 }
 
+VkShaderModule load_shader_module(VkDevice device, const char* path);
+
+
+VkPipeline mg_pipe_create_spv(const char *vertsrc,const char *fragsrc) {
+    uint32_t count = 0;
+
+    VkShaderModule vert = VK_NULL_HANDLE;
+    VkShaderModule frag = VK_NULL_HANDLE;
+    
+    if(vertsrc){vert = load_shader_module(mg_get_device(), vertsrc);count++;}
+    if(fragsrc){frag = load_shader_module(mg_get_device(), fragsrc);count++;}
+    
+    stages[0].module = vert;
+    stages[1].module = frag;
+    pipelineInfo.stageCount = count;
+    
+    if (vkCreateGraphicsPipelines(mg_get_device(), cache, 1, &pipelineInfo, NULL, &pipelines[next_pipe]) != VK_SUCCESS) {
+        return VK_NULL_HANDLE;
+    }
+    
+    vkDestroyShaderModule(mg_get_device(), vert, NULL);
+    vkDestroyShaderModule(mg_get_device(), frag, NULL);
+    
+    //Il a bien été créé et tamponné
+    flags[next_pipe] |= MG_VALID_PIPELINE;
+    return pipelines[next_pipe++];
+}
+
 
 
 void mg_pipe_decl_vertex(VkVertexInputBindingDescription* pvert,
@@ -680,4 +708,177 @@ VkDescriptorSet mg_pipe_set_ubo(uint32_t set,uint32_t binding,VkDescriptorPool d
     
     vkUpdateDescriptorSets(mg_get_device(), 1, &vkWrites, 0, NULL);
     return cset;
+}
+
+// ============================================================================
+// SHADERS
+// ============================================================================
+
+VkShaderModule compile_glsl_live(VkDevice device, const char* source, shaderc_shader_kind kind, const char* name) {
+    shaderc_compiler_t compiler = shaderc_compiler_initialize();
+    shaderc_compile_options_t options = shaderc_compile_options_initialize();
+    
+    // Optionnel : optimiser les performances du shader
+    shaderc_compile_options_set_optimization_level(options, shaderc_optimization_level_performance);
+
+    // Compilation directe de la chaîne GLSL vers SPIR-V en mémoire
+    shaderc_compilation_result_t result = shaderc_compile_into_spv(
+        compiler,
+        source,
+        strlen(source),
+        kind, // shaderc_vertex_shader ou shaderc_fragment_shader
+        name,
+        "main",
+        options
+    );
+
+    if (shaderc_result_get_compilation_status(result) != shaderc_compilation_status_success) {
+        fprintf(stderr, "Erreur shader (%s) :\n%s\n", name, shaderc_result_get_error_message(result));
+        shaderc_result_release(result);
+        shaderc_compile_options_release(options);
+        shaderc_compiler_release(compiler);
+        return VK_NULL_HANDLE;
+    }
+
+    // Création immédiate du VkShaderModule à partir du buffer mémoire
+    VkShaderModuleCreateInfo info = {
+        .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        .codeSize = shaderc_result_get_length(result),
+        .pCode = (const uint32_t*)shaderc_result_get_bytes(result)
+    };
+
+    VkShaderModule mod = VK_NULL_HANDLE;
+    vkCreateShaderModule(device, &info, NULL, &mod);
+
+    // Nettoyage mémoire du compilateur
+    shaderc_result_release(result);
+    shaderc_compile_options_release(options);
+    shaderc_compiler_release(compiler);
+
+    return mod;
+}
+
+VkShaderModule mg_compile_glsl_module(
+    VkDevice device,
+    const char* sourceCode,
+    shaderc_shader_kind kind, // shaderc_fragment_shader ou shaderc_vertex_shader
+    char* errorOut,
+    size_t errorOutSize)
+{
+    shaderc_compiler_t compiler = shaderc_compiler_initialize();
+    shaderc_compile_options_t options = shaderc_compile_options_initialize();
+    shaderc_compile_options_set_optimization_level(options, shaderc_optimization_level_performance);
+
+    shaderc_compilation_result_t result = shaderc_compile_into_spv(
+        compiler, sourceCode, strlen(sourceCode), kind, "live_shader.frag", "main", options
+    );
+
+    VkShaderModule module = VK_NULL_HANDLE;
+    if (shaderc_result_get_compilation_status(result) != shaderc_compilation_status_success) {
+        if (errorOut && errorOutSize > 0) {
+            snprintf(errorOut, errorOutSize, "%s", shaderc_result_get_error_message(result));
+        }
+    } else {
+        if (errorOut && errorOutSize > 0) errorOut[0] = '\0';
+
+        VkShaderModuleCreateInfo createInfo = {
+            .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+            .codeSize = shaderc_result_get_length(result),
+            .pCode = (const uint32_t*)shaderc_result_get_bytes(result)
+        };
+        vkCreateShaderModule(device, &createInfo, NULL, &module);
+    }
+
+    shaderc_result_release(result);
+    shaderc_compile_options_release(options);
+    shaderc_compiler_release(compiler);
+    return module;
+}
+
+static char    err[1024];
+
+VkShaderModule mg_shader_load(const char *path,shaderc_shader_kind kind) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+
+    fseek(f, 0, SEEK_END);
+    long size = ftell(f);
+    fseek(f, 0, SEEK_SET);
+
+    if (size < 0) {
+        fclose(f);
+        return NULL;
+    }
+
+    char *buf = malloc((size_t)size + 1);
+    if (!buf) {
+        fclose(f);
+        return NULL;
+    }
+
+    size_t read = fread(buf, 1, (size_t)size, f);
+    buf[read] = '\0';
+    fclose(f);
+
+    
+    VkShaderModule shad = mg_compile_glsl_module(mg_get_device(),buf,kind,err,sizeof(err));
+    free(buf);
+    return shad;
+}
+
+// Helper pour charger un fichier .spv
+VkShaderModule load_shader_module(VkDevice device, const char* path) {
+    FILE* f = fopen(path, "rb");
+    if (!f) { fprintf(stderr, "Shader introuvable : %s\n", path); exit(1); }
+    fseek(f, 0, SEEK_END);
+    size_t size = ftell(f);
+    rewind(f);
+    uint32_t* code = (uint32_t*)malloc(size);
+    fread(code, 1, size, f);
+    fclose(f);
+
+    VkShaderModuleCreateInfo info = {
+        .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        .codeSize = size,
+        .pCode = code
+    };
+    VkShaderModule mod;
+    vkCreateShaderModule(device, &info, NULL, &mod);
+    free(code);
+    return mod;
+}
+//-----------------------------------------------------------------------------
+bool mg_load_shader_source(const char* filepath, char* outBuffer, size_t bufferSize) {
+    if (!filepath || !outBuffer || bufferSize == 0) {
+        return false;
+    }
+
+    FILE* file = fopen(filepath, "rb"); // "rb" évite les décalages de taille avec les \r\n sous Windows
+    if (!file) {
+        outBuffer[0] = '\0';
+        return false;
+    }
+
+    // Mesurer la taille du fichier
+    fseek(file, 0, SEEK_END);
+    long fileSize = ftell(file);
+    rewind(file);
+
+    if (fileSize < 0) {
+        fclose(file);
+        outBuffer[0] = '\0';
+        return false;
+    }
+
+    // Tronquer proprement si le fichier dépasse la capacité de liveFragSource
+    size_t toRead = (size_t)fileSize;
+    if (toRead >= bufferSize) {
+        toRead = bufferSize - 1;
+    }
+
+    size_t bytesRead = fread(outBuffer, 1, toRead, file);
+    outBuffer[bytesRead] = '\0'; // Indispensable pour ImGui::InputTextMultiline
+
+    fclose(file);
+    return true;
 }
